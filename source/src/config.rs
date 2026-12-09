@@ -14,9 +14,10 @@ pub enum Kind {
     Recordatorios,
     Musica,
     Fotos,
+    Ia,
 }
 
-pub const KINDS: [Kind; 9] = [
+pub const KINDS: [Kind; 10] = [
     Kind::Reloj,
     Kind::Calendario,
     Kind::Tiempo,
@@ -26,6 +27,7 @@ pub const KINDS: [Kind; 9] = [
     Kind::Recordatorios,
     Kind::Musica,
     Kind::Fotos,
+    Kind::Ia,
 ];
 
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, Hash)]

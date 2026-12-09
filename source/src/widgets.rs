@@ -43,6 +43,7 @@ pub fn name(k: Kind) -> &'static str {
         Kind::Recordatorios => "Recordatorios",
         Kind::Musica => "Música",
         Kind::Fotos => "Fotos",
+        Kind::Ia => "Límites de IA",
     }
 }
 
@@ -60,6 +61,9 @@ pub fn variant_name(k: Kind, s: Size) -> &'static str {
         (Kind::Notas, Size::Grande) => "Todas las notas",
         (Kind::Recordatorios, Size::Grande) => "Lista",
         (Kind::Fotos, _) => "Destacadas",
+        (Kind::Ia, Size::Pequeno) => "Anillos",
+        (Kind::Ia, Size::Mediano) => "Barras",
+        (Kind::Ia, Size::Grande) => "Detalle",
         _ => s.name(),
     }
 }
@@ -71,11 +75,17 @@ pub fn desc(k: Kind) -> &'static str {
         Kind::Tiempo => "Consulta el tiempo actual y el pronóstico de una ubicación.",
         Kind::Monitor => "Uso de CPU, GPU, memoria y temperatura del equipo.",
         Kind::Baterias => "Batería de mandos, ratones y otros dispositivos.",
-        Kind::Notas => "Ten a la vista tus notas de ~/.config/vitrina/notas.md.",
+        Kind::Notas => "Ten a la vista tus notas (notas.md en la carpeta de Vitrina).",
         Kind::Recordatorios => "Marca tareas pendientes directamente en el escritorio.",
-        Kind::Musica => "Controla lo que suena en cualquier reproductor (MPRIS).",
+        Kind::Musica => "Controla lo que suena en cualquier reproductor.",
         Kind::Fotos => "Recuerdos de tu carpeta de imágenes, uno nuevo cada hora.",
+        Kind::Ia => "Cuánto te queda de Claude, Codex y Antigravity: límite de 5 horas y semanal.",
     }
+}
+
+/// Cards drawn translucent in glass mode (the rest keep their own colourful background).
+pub fn glass_card(k: Kind, s: Size) -> bool {
+    !matches!(k, Kind::Tiempo | Kind::Musica | Kind::Fotos) && !(k == Kind::Reloj && s == Size::Pequeno)
 }
 
 pub fn has_settings(k: Kind) -> bool {
@@ -89,6 +99,8 @@ pub struct Ctx<'a> {
     pub cfg: &'a Config,
     pub imgs: &'a HashMap<u64, ImgData>,
     pub glass: bool,
+    /// logical screen size when the blurred wallpaper image stands in for compositor blur
+    pub wall: Option<(f32, f32)>,
 }
 
 pub enum Act {
@@ -99,6 +111,7 @@ pub enum Act {
     Open(PathBuf),
     NextPhoto(u64),
     Launch(&'static str, &'static [&'static str]),
+    Refresh,
 }
 
 // ---------------------------------------------------------------- common
@@ -108,6 +121,9 @@ fn card(p: &mut Painter, r: Rect, cx: &Ctx, bg: Option<(Col, Col)>) {
         Some((a, b)) => p.rrect_v(r, RADIUS, a, b),
         None => {
             let c = if cx.glass { cx.th.bg_glass } else { cx.th.bg };
+            if let (true, Some((sw, sh))) = (cx.glass, cx.wall) {
+                p.image(data::IMG_WALL, r, RADIUS, [r.x / sw, r.y / sh, r.right() / sw, r.bottom() / sh], 1.0);
+            }
             p.rrect(r, RADIUS, c);
         }
     }
@@ -127,6 +143,7 @@ pub fn draw(p: &mut Painter, w: &WidgetCfg, r: Rect, cx: &Ctx) {
         Kind::Recordatorios => reminders(p, w, r, cx),
         Kind::Musica => music(p, w, r, cx),
         Kind::Fotos => photos(p, w, r, cx),
+        Kind::Ia => ai(p, w, r, cx),
     }
 }
 
@@ -166,6 +183,7 @@ pub fn hit(w: &WidgetCfg, r: Rect, x: f32, y: f32, cx: &Ctx) -> Option<Act> {
         Kind::Calendario => Some(Act::Open(crate::config::events_path())),
         Kind::Fotos => Some(Act::NextPhoto(w.id)),
         Kind::Monitor => Some(Act::Launch("plasma-systemmonitor", &[])),
+        Kind::Ia => Some(Act::Refresh),
         _ => None,
     }
 }
@@ -586,6 +604,9 @@ fn ring(p: &mut Painter, x: f32, y: f32, rad: f32, th: f32, v: f32, c: Col, cx: 
 }
 
 fn hostname() -> String {
+    #[cfg(windows)]
+    return std::env::var("COMPUTERNAME").unwrap_or_default();
+    #[cfg(not(windows))]
     std::fs::read_to_string("/etc/hostname").map(|s| s.trim().to_string()).unwrap_or_default()
 }
 
@@ -596,7 +617,7 @@ fn monitor(p: &mut Painter, w: &WidgetCfg, r: Rect, cx: &Ctx) {
         ("CPU", Some(s.cpu), format!("{}%", (s.cpu * 100.0).round()), cx.th.green),
         ("GPU", s.gpu, s.gpu.map(|g| format!("{}%", (g * 100.0).round())).unwrap_or("—".into()), cx.th.blue),
         ("RAM", Some(s.ram), format!("{:.1}", s.ram_used).replace('.', ","), cx.th.purple),
-        ("TEMP", s.temp.map(|t| t / 100.0), s.temp.map(|t| format!("{}°", t.round())).unwrap_or("—".into()), cx.th.orange),
+        ("TEMP", s.temp.or(s.gpu_temp).map(|t| t / 100.0), s.temp.or(s.gpu_temp).map(|t| format!("{}°", t.round())).unwrap_or("—".into()), cx.th.orange),
     ];
     match w.tam {
         Size::Pequeno => {
@@ -851,6 +872,191 @@ fn photos(p: &mut Painter, w: &WidgetCfg, r: Rect, cx: &Ctx) {
         for l in lines {
             p.text(r.x + PAD, y, &l, 13.0, W::Semibold, WHITE, Align::Left);
             y += 17.0;
+        }
+    }
+}
+
+// ---------------------------------------------------------------- AI limits
+fn ai_color(id: &str, cx: &Ctx) -> Col {
+    match id {
+        "claude" => rgb(0xD97757),
+        "codex" => {
+            if cx.th.dark {
+                rgb(0xE5E5EA)
+            } else {
+                rgb(0x1C1C1E)
+            }
+        }
+        _ => rgb(0x4285F4),
+    }
+}
+
+/// Small app badge with a generic symbol: asterisk (Claude), prompt (Codex), chevron (Antigravity).
+fn ai_badge(p: &mut Painter, id: &str, x: f32, y: f32, s: f32, cx: &Ctx) {
+    let r = Rect::new(x, y, s, s);
+    let (cxx, cyy) = (r.cx(), r.cy());
+    match id {
+        "claude" => {
+            p.rrect(r, s * 0.26, rgb(0xD97757));
+            for i in 0..4 {
+                let a = i as f32 * std::f32::consts::PI / 4.0;
+                let (dx, dy) = (a.cos() * s * 0.3, a.sin() * s * 0.3);
+                p.line(cxx - dx, cyy - dy, cxx + dx, cyy + dy, s * 0.1, WHITE);
+            }
+        }
+        "codex" => {
+            let bg = if cx.th.dark { rgb(0xF2F2F7) } else { rgb(0x1C1C1E) };
+            let fg = if cx.th.dark { rgb(0x1C1C1E) } else { WHITE };
+            p.rrect(r, s * 0.26, bg);
+            p.line(x + s * 0.24, y + s * 0.32, x + s * 0.42, y + s * 0.5, s * 0.09, fg);
+            p.line(x + s * 0.42, y + s * 0.5, x + s * 0.24, y + s * 0.68, s * 0.09, fg);
+            p.line(x + s * 0.52, y + s * 0.7, x + s * 0.76, y + s * 0.7, s * 0.09, fg);
+        }
+        _ => {
+            p.rrect_v(r, s * 0.26, rgb(0x5B9BFF), rgb(0x2F6FE0));
+            p.line(x + s * 0.26, y + s * 0.66, x + s * 0.5, y + s * 0.3, s * 0.1, WHITE);
+            p.line(x + s * 0.5, y + s * 0.3, x + s * 0.74, y + s * 0.66, s * 0.1, WHITE);
+        }
+    }
+}
+
+fn ai_bar_col(app: &str, left: f32, cx: &Ctx) -> Col {
+    if left < 0.1 {
+        cx.th.red
+    } else if left < 0.25 {
+        cx.th.orange
+    } else {
+        ai_color(app, cx)
+    }
+}
+
+fn ai_bar(p: &mut Painter, r: Rect, left: Option<f32>, col: Col, cx: &Ctx) {
+    p.rrect(r, r.h * 0.5, alpha(cx.th.text, if cx.th.dark { 0.16 } else { 0.1 }));
+    if let Some(v) = left {
+        if v > 0.003 {
+            p.rrect(Rect::new(r.x, r.y, (r.w * v).max(r.h), r.h), r.h * 0.5, col);
+        }
+    }
+}
+
+fn pct_txt(left: Option<f32>) -> String {
+    left.map(|v| format!("{}%", (v * 100.0).round())).unwrap_or_else(|| "—".into())
+}
+
+fn reset_txt(w: Option<&crate::ai::AiWin>, now: i64) -> String {
+    match w.and_then(|w| w.reset_in(now).map(|s| (s, w.approx))) {
+        Some((s, approx)) => format!("{}{}", if approx { "≤ " } else { "" }, crate::ai::fmt_in(s)),
+        None => String::new(),
+    }
+}
+
+fn ai(p: &mut Painter, w: &WidgetCfg, r: Rect, cx: &Ctx) {
+    card(p, r, cx, None);
+    let now = cx.now.timestamp();
+    let apps: Vec<crate::ai::AiApp> = if cx.d.ai.is_empty() {
+        crate::ai::APPS.iter().map(|(id, n)| crate::ai::AiApp { id: id.to_string(), name: n.to_string(), ..Default::default() }).collect()
+    } else {
+        cx.d.ai.clone()
+    };
+    let left = |a: &crate::ai::AiApp, five: bool| -> Option<f32> {
+        if a.updated == 0 {
+            return None;
+        }
+        let w = if five { a.five.as_ref() } else { a.week.as_ref() };
+        w.map(|w| w.left(now))
+    };
+    let title_col = rgb(0xBF5AF2);
+    match w.tam {
+        Size::Pequeno => {
+            p.text(r.x + PAD, r.y + PAD + 12.0, "Límites de IA", 13.0, W::Semibold, title_col, Align::Left);
+            let cw = (r.w - 2.0 * PAD + 8.0) / 3.0;
+            for (i, a) in apps.iter().enumerate().take(3) {
+                let x = r.x + PAD - 4.0 + cw * (i as f32 + 0.5);
+                let y = r.y + 76.0;
+                let (f, wk) = (left(a, true), left(a, false));
+                let col = ai_color(&a.id, cx);
+                ring(p, x, y, 22.0, 5.5, f.unwrap_or(0.0), ai_bar_col(&a.id, f.unwrap_or(1.0), cx), cx);
+                ring(p, x, y, 14.0, 4.0, wk.unwrap_or(0.0), alpha(col, 0.55), cx);
+                ai_badge(p, &a.id, x - 6.5, y - 6.5, 13.0, cx);
+                let name_col = if a.found { cx.th.text } else { cx.th.text3 };
+                p.text_fit(x, y + 40.0, &a.name, 10.5, W::Semibold, name_col, Align::Center, cw - 2.0);
+                p.text(x, y + 57.0, &pct_txt(f), 13.0, W::Semibold, if a.found { cx.th.text } else { cx.th.text3 }, Align::Center);
+                let wtxt = match wk {
+                    Some(v) => format!("7d {}%", (v * 100.0).round()),
+                    None => if a.found { "7d —".into() } else { "no está".into() },
+                };
+                p.text_fit(x, y + 72.0, &wtxt, 10.0, W::Medium, cx.th.text2, Align::Center, cw - 2.0);
+            }
+        }
+        Size::Mediano => {
+            let (c1, c2, bw) = (r.x + 136.0, r.x + 250.0, 98.0);
+            p.text(r.x + PAD, r.y + PAD + 12.0, "Límites de IA", 13.0, W::Semibold, title_col, Align::Left);
+            p.text(c1, r.y + PAD + 12.0, "5 horas", 11.0, W::Semibold, cx.th.text2, Align::Left);
+            p.text(c2, r.y + PAD + 12.0, "Semana", 11.0, W::Semibold, cx.th.text2, Align::Left);
+            for (i, a) in apps.iter().enumerate().take(3) {
+                let y0 = r.y + 44.0 + i as f32 * 39.0;
+                ai_badge(p, &a.id, r.x + PAD, y0 + 4.0, 24.0, cx);
+                let name_col = if a.found { cx.th.text } else { cx.th.text3 };
+                p.text_fit(r.x + PAD + 32.0, y0 + 15.0, &a.name, 13.0, W::Semibold, name_col, Align::Left, 84.0);
+                let sub = if !a.found {
+                    "No detectado".to_string()
+                } else if !a.note.is_empty() && a.updated == 0 {
+                    "Sin datos".to_string()
+                } else if a.plan.is_empty() {
+                    crate::ai::fmt_age(now - a.updated)
+                } else {
+                    format!("{} · {}", a.plan, crate::ai::fmt_age(now - a.updated))
+                };
+                p.text_fit(r.x + PAD + 32.0, y0 + 29.0, &sub, 10.0, W::Medium, cx.th.text2, Align::Left, 86.0);
+                for (k, cxl) in [(true, c1), (false, c2)] {
+                    let v = left(a, k);
+                    let win = if k { a.five.as_ref() } else { a.week.as_ref() };
+                    p.text(cxl, y0 + 13.0, &pct_txt(v), 13.0, W::Semibold, if a.found { cx.th.text } else { cx.th.text3 }, Align::Left);
+                    p.text_fit(cxl + bw, y0 + 13.0, &reset_txt(win, now), 10.0, W::Medium, cx.th.text2, Align::Right, bw - 40.0);
+                    ai_bar(p, Rect::new(cxl, y0 + 20.0, bw, 6.0), v, ai_bar_col(&a.id, v.unwrap_or(1.0), cx), cx);
+                }
+            }
+        }
+        Size::Grande => {
+            p.text(r.x + PAD, r.y + PAD + 12.0, "Límites de IA", 13.0, W::Semibold, title_col, Align::Left);
+            let newest = apps.iter().map(|a| a.updated).max().unwrap_or(0);
+            if newest > 0 {
+                p.text(r.right() - PAD, r.y + PAD + 12.0, &format!("Actualizado {}", crate::ai::fmt_age(now - newest)), 11.0, W::Medium, cx.th.text2, Align::Right);
+            }
+            let colw = (r.w - 2.0 * PAD - 16.0) / 2.0;
+            for (i, a) in apps.iter().enumerate().take(3) {
+                let y0 = r.y + 42.0 + i as f32 * 104.0;
+                if i > 0 {
+                    p.rrect(Rect::new(r.x + PAD, y0 - 6.0, r.w - 2.0 * PAD, 1.0), 0.5, cx.th.sep);
+                }
+                ai_badge(p, &a.id, r.x + PAD, y0 + 2.0, 20.0, cx);
+                let name_col = if a.found { cx.th.text } else { cx.th.text3 };
+                let nw = p.text(r.x + PAD + 28.0, y0 + 17.0, &a.name, 14.0, W::Semibold, name_col, Align::Left);
+                if !a.plan.is_empty() {
+                    p.text(r.x + PAD + 34.0 + nw, y0 + 17.0, &a.plan, 11.0, W::Medium, cx.th.text2, Align::Left);
+                }
+                let note = if !a.found {
+                    "No detectado en este equipo".to_string()
+                } else if !a.note.is_empty() {
+                    a.note.clone()
+                } else {
+                    crate::ai::fmt_age(now - a.updated)
+                };
+                let note_col = if a.found && !a.note.is_empty() { cx.th.orange } else { cx.th.text2 };
+                p.text_fit(r.right() - PAD, y0 + 17.0, &note, 10.5, W::Medium, note_col, Align::Right, 170.0);
+                for (k, label) in [(true, "Sesión de 5 horas"), (false, "Semana")] {
+                    let x = r.x + PAD + if k { 0.0 } else { colw + 16.0 };
+                    let v = left(a, k);
+                    let win = if k { a.five.as_ref() } else { a.week.as_ref() };
+                    p.text(x, y0 + 40.0, label, 11.0, W::Medium, cx.th.text2, Align::Left);
+                    p.text(x, y0 + 64.0, &pct_txt(v), 21.0, W::Semibold, if a.found { cx.th.text } else { cx.th.text3 }, Align::Left);
+                    let rt = reset_txt(win, now);
+                    ai_bar(p, Rect::new(x, y0 + 72.0, colw, 7.0), v, ai_bar_col(&a.id, v.unwrap_or(1.0), cx), cx);
+                    if !rt.is_empty() {
+                        p.text_fit(x, y0 + 93.0, &format!("Se renueva en {rt}"), 10.5, W::Medium, cx.th.text2, Align::Left, colw);
+                    }
+                }
+            }
         }
     }
 }

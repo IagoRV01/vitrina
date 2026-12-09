@@ -249,6 +249,15 @@ pub fn kind_icon(p: &mut Painter, k: Kind, r: Rect) {
             p.rrect_v(r, rad, rgb(0xFF6482), rgb(0xFA2D48));
             note(p, cx, cy, s * 0.62, WHITE);
         }
+        Kind::Ia => {
+            p.rrect_v(r, rad, rgb(0x7D7AFF), rgb(0xBF5AF2));
+            for (i, f) in [0.82f32, 0.45, 0.66].iter().enumerate() {
+                let y = r.y + s * (0.3 + i as f32 * 0.2);
+                let bar = Rect::new(r.x + s * 0.2, y - s * 0.045, s * 0.6, s * 0.09);
+                p.rrect(bar, s * 0.045, rgba(0xFFFFFF, 0.35));
+                p.rrect(Rect::new(bar.x, bar.y, bar.w * f, bar.h), s * 0.045, WHITE);
+            }
+        }
         Kind::Fotos => {
             p.rrect(r, rad, WHITE);
             let cols = [0xFF9500, 0xFFCC00, 0x34C759, 0x30B0C7, 0x007AFF, 0xAF52DE, 0xFF2D55, 0xFF3B30];

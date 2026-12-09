@@ -84,13 +84,34 @@ impl Theme {
     }
 }
 
-pub fn kdeglobals_path() -> std::path::PathBuf {
-    crate::util::home().join(".config/kdeglobals")
+/// File whose changes may flip the system colour scheme (None: poll `system_is_dark`).
+pub fn watch_path() -> Option<std::path::PathBuf> {
+    #[cfg(windows)]
+    {
+        None
+    }
+    #[cfg(not(windows))]
+    {
+        Some(crate::util::home().join(".config/kdeglobals"))
+    }
+}
+
+/// Windows: "Choose your app mode" (AppsUseLightTheme = 0 means dark).
+#[cfg(windows)]
+pub fn system_is_dark() -> bool {
+    crate::plat::reg_dword(
+        r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize",
+        "AppsUseLightTheme",
+    )
+    .map(|v| v == 0)
+    .unwrap_or(false)
 }
 
 /// Reads the window background colour of the KDE colour scheme.
+#[cfg(not(windows))]
 pub fn system_is_dark() -> bool {
-    let Ok(s) = std::fs::read_to_string(kdeglobals_path()) else {
+    let Some(p) = watch_path() else { return false };
+    let Ok(s) = std::fs::read_to_string(p) else {
         return false;
     };
     let mut in_window = false;

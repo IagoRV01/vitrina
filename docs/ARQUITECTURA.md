@@ -1,58 +1,84 @@
 # Vitrina — guía para agentes
 
-Widgets de escritorio estilo macOS (Sonoma) para Linux/Wayland. Usuario objetivo: la BC-250 del
-usuario (Bazzite 43, KDE Plasma 6.5 / KWin Wayland, RADV), 1920x1080 escala 1, `ssh pc2`.
+Widgets de escritorio estilo macOS (Sonoma) para Linux/Wayland y Windows 10/11. Equipos del usuario:
+la BC-250 (Bazzite 43, KDE Plasma 6.5 / KWin Wayland, RADV, 1920x1080 escala 1, `ssh pc2`) y su PC
+con Windows 11 (4K al 150 %, dos RTX 5060 Ti, tema oscuro).
 
 ## Estructura
-- `source/` crate Rust (`vitrina`). Fuentes Inter (OFL) embebidas en `source/fonts/`.
-- `scripts/build_bc250.sh` sincroniza `source/` a `~/vitrina-build/src` en la BC-250 y compila en la
-  imagen podman `vitrina-builder` (Debian trixie + rustup; `scripts/build/Containerfile`). Deja el
-  binario en `./target/vitrina`. Caché de cargo en `~/vitrina-build/{registry,target}`.
-- `scripts/install_bc250.sh` instala `./target/vitrina` en la BC-250 con `scripts/user/instalar.sh`
-  (`~/.local/bin/vitrina`, lanzador `~/.local/share/applications/vitrina.desktop` «Widgets», icono
-  `~/.local/share/icons/hicolor/scalable/apps/vitrina.svg`, autoarranque `~/.config/autostart/vitrina.desktop`
-  con `--daemon`). `scripts/user/desinstalar.sh [--todo]` lo quita.
-- `scripts/restart_bc250.sh [top]` relanza el binario de `~/vitrina-build` como unidad `vitrina-test`
-  (para probar sin instalar; `top` sube la capa sobre las ventanas para las capturas).
-- `scripts/shot.sh NOMBRE` captura la pantalla de la BC-250 (spectacle) en `frames/NOMBRE.png`.
-- `scripts/fake_mpris.py [seg] [carátula]` reproductor MPRIS falso (sin sonido) para probar Música.
+- `source/` crate Rust (`vitrina`). Fuentes Inter (OFL) embebidas en `source/fonts/`. Icono en
+  `source/res/vitrina.ico` (lo genera `scripts/make_icon.py`; `build.rs` lo incrusta en el .exe).
+- Linux: `scripts/build_bc250.sh` sincroniza `source/` a `~/vitrina-build/src` en la BC-250 y compila
+  en la imagen podman `vitrina-builder` (Debian trixie; `scripts/build/Containerfile`) → `./target/vitrina`.
+  `scripts/build_release_linux.sh` compila la release en Ubuntu 22.04 (`vitrina-builder-rel`, glibc 2.35,
+  para que funcione en más distros) → `target/release/vitrina-linux-x86_64`.
+- Windows: `cargo +stable-x86_64-pc-windows-msvc build --release` en `source/` con
+  `CARGO_TARGET_DIR=debug/cargo-win` (la toolchain por defecto del PC es GNU: usar la MSVC). Copiar a
+  `target/windows/Vitrina.exe`.
+- `scripts/win_test.sh start|ctl|shot NOMBRE [over]|log|stop` prueba en Windows **sin molestar**:
+  ventanas en -32000 (fuera de pantalla, nunca activas), datos en `debug/winhome` (`VITRINA_HOME`),
+  `VITRINA_PORTABLE=1` evita la autoinstalación. `shot` guarda el último fotograma sobre el fondo de
+  pantalla en `frames/`.
+- `scripts/install_bc250.sh` instala `./target/vitrina` en la BC-250 con `scripts/user/instalar.sh`.
+  `scripts/restart_bc250.sh [top]` relanza el binario de prueba como unidad `vitrina-test`;
+  `scripts/shot.sh NOMBRE` captura la BC-250. `scripts/fake_mpris.py` reproductor MPRIS falso.
+- `scripts/package_release.sh` arma `target/release/*.zip|*.tar.gz` y `gh release create`.
 
 ## Módulos (`source/src`)
-- `app.rs` Wayland: dos superficies layer-shell a pantalla completa (anclaje en los 4 bordes,
-  exclusive zone -1): **desk** (capa Bottom, encima del fondo y debajo de las ventanas, región de
-  entrada = rectángulos de los widgets para que el resto del escritorio siga recibiendo clics) y
-  **over** (capa Overlay, solo existe en menú/galería/ajustes; teclado Exclusive/OnDemand).
-  Desenfoque con `org_kde_kwin_blur` (KWin solo relee la región si se crea un objeto nuevo:
-  `apply_blur` libera y recrea). Callbacks de frame: no se vuelve a pintar hasta que KWin muestre el
-  anterior, así tapado por ventanas no gasta nada. Si KWin cierra la capa (pantalla apagada) se recrea
-  a los 3 s.
-- `ui.rs` modos (`Normal`, `Menu`, `Edit` = galería, `Settings` = buscador de ciudad), entrada,
-  colocación (imán a bordes de otros widgets + rejilla de 8 px, sin solapes), composición y órdenes IPC.
-- `widgets.rs` dibujo de cada widget en unidades lógicas. Tamaños: pequeño 170, mediano 364x170,
-  grande 364x364, separación 24, radio 22. `hit()` = acciones de clic.
-- `draw.rs` Painter: instancias SDF (rrect con degradado/borde/sombra, arco, segmento, triángulo,
-  glifo, imagen, media luna), pila de transformaciones (las vistas previas de la galería son el mismo
-  widget escalado) y de recortes.
-- `shader.wgsl` un solo pipeline instanciado; alfa premultiplicado; todo en píxeles físicos.
-  (WGSL porque es el formato nativo de wgpu; no hay GLSL.)
-- `gpu.rs` wgpu 27 sobre Vulkan: atlas R8 de 2048² para glifos, texturas para fotos/carátulas,
-  `PresentMode::Mailbox` (FIFO bloquea cuando la superficie está tapada).
-- `text.rs` fontdue: Inter (texto) / Inter Display (≥20 px, como SF Pro Display), kerning, ajuste con «…».
-- `data.rs` hilos: tiempo (Open-Meteo, cada 15 min, caché en `~/.cache/vitrina/`), sistema
-  (/proc, hwmon k10temp/amdgpu; GPU: `gpu_busy_percent` o, si no existe —la BC-250 no lo soporta—,
-  tiempo `drm-engine-gfx` de los fdinfo de todos los procesos), baterías (/sys/class/power_supply),
-  música (MPRIS por zbus, carátula y color medio), fotos (`XDG_PICTURES_DIR`, si está vacía usa
-  `/usr/share/wallpapers`), geocodificación (Open-Meteo, idioma es).
-- `config.rs` `~/.config/vitrina/config.toml` (serde, nombres en español) y ficheros de datos.
-- `ipc.rs` socket `$XDG_RUNTIME_DIR/vitrina.sock`, instancia única.
+- `app.rs` estado común (`App`, modos, `Key`, `Cursor`, botones con códigos evdev).
+- `plat/` back-ends de ventanas; cada uno da `Plat`, `Surf`, `Tx`, `run()` y los ganchos
+  `set_cursor`, `plat_mode_changed`, `plat_tick`, `update_regions`, `present`, `set_desk_top`, `shot`.
+  - `plat/wayland.rs`: dos superficies layer-shell a pantalla completa: **desk** (capa Bottom, región de
+    entrada = widgets) y **over** (Overlay, solo en menú/galería/ajustes). Desenfoque `org_kde_kwin_blur`
+    (hay que recrear el objeto para que KWin relea la región). Callbacks de frame: tapado no pinta.
+  - `plat/win.rs`: dos ventanas *layered* (WS_EX_LAYERED|TOOLWINDOW) del área de trabajo del monitor
+    principal. desk: siempre al fondo (WM_WINDOWPOSCHANGING fuerza HWND_BOTTOM), nunca se activa
+    (MA_NOACTIVATE). over: TOPMOST, toma el teclado. Se pinta fuera de pantalla con wgpu, se lee el
+    fotograma (BGRA premultiplicado) y se entrega con `UpdateLayeredWindow`; los píxeles con alfa 0 dejan
+    pasar los clics, por eso el overlay pinta un «suelo» casi invisible. El wndproc **no toca `App`**:
+    encola eventos que el bucle aplica (evita reentradas). Vidrio: no hay desenfoque del compositor, así
+    que se difumina el fondo de pantalla (imagen `IMG_WALL`) y se dibuja detrás de las tarjetas.
+    También instalación/desinstalación (`%LOCALAPPDATA%\Programs\Vitrina`, menú Inicio, clave Run,
+    entrada en Aplicaciones instaladas). Abrir el .exe descargado lo instala y lo lanza.
+- `ui.rs` modos (`Normal`, `Menu`, `Edit` = galería, `Settings`), entrada, colocación, órdenes IPC.
+- `widgets.rs` dibujo de cada widget. Tamaños: pequeño 170, mediano 364x170, grande 364x364.
+- `ai.rs` límites de IA (solo lectura, nunca escribe en ficheros de otras apps):
+  - Claude: `~/.claude/.credentials.json` (`claudeAiOauth.accessToken`, `expiresAt` ms) →
+    `GET api.anthropic.com/api/oauth/usage` con `anthropic-beta: oauth-2025-04-20` (`five_hour` /
+    `seven_day`: `utilization` 0–100, `resets_at`). No renueva tokens caducados (rotarían los de Claude
+    Code). En Windows, si no hay credenciales: la app de escritorio guarda muestras en
+    `%LOCALAPPDATA%\Claude-Data\<id>\plan-usage-history.json` (`samples[].u.fh` / `.sd` en %, `t` ms),
+    sin hora de reinicio (se estima: «≤»).
+  - Codex: `~/.codex/auth.json` (`tokens.access_token`, `tokens.account_id`) →
+    `GET chatgpt.com/backend-api/wham/usage` (`rate_limit.primary_window|secondary_window`:
+    `used_percent`, `limit_window_seconds`, `reset_at`). Si falla: último `rate_limits` de
+    `~/.codex/sessions/AAAA/MM/DD/rollout-*.jsonl` (`primary/secondary`, `window_minutes`, `resets_at`).
+  - Antigravity: `~/.gemini/antigravity/daemon/hub_*.json` (`pid`, `httpPort`, `httpsPort`, `csrfToken`)
+    → `POST /exa.language_server_pb.LanguageServerService/RetrieveUserQuotaSummary` (luego
+    `GetUserStatus`) con `X-Codeium-Csrf-Token` y `Connect-Protocol-Version: 1`. Solo responde con
+    Antigravity abierto; HTTPS con certificado propio (verificador local). Formato sin probar en vivo
+    (el usuario no lo tenía abierto): `ag_buckets` busca cualquier `remainingFraction` y clasifica por
+    texto (week/7d → semanal). Tests en `ai.rs`.
+  - Caché de la última lectura en `<cache>/ia.json`. APIs remotas cada 3 min, locales cada minuto;
+    clic en el widget = actualizar ya.
+- `data.rs` hilos y tipos comunes: tiempo (Open-Meteo), fotos, carátulas, ficheros de texto.
+  `sys_linux.rs` (/proc, hwmon, fdinfo DRM, power_supply, MPRIS) y `sys_win.rs` (GetSystemTimes,
+  GlobalMemoryStatusEx, NVML cargada en tiempo de ejecución, GetSystemPowerStatus, sesiones multimedia
+  GSMTC con WinRT) se eligen con `#[path]` en `main.rs`.
+- `draw.rs`, `shader.wgsl`, `gpu.rs` (canvas de superficie en Wayland o fuera de pantalla con lectura en
+  Windows; DX12/Vulkan en Windows), `text.rs`, `theme.rs` (KDE: kdeglobals; Windows: AppsUseLightTheme),
+  `config.rs`, `ipc.rs` (Unix socket / TCP 127.0.0.1 con token en `%LOCALAPPDATA%\Vitrina\control.txt`),
+  `util.rs` (rutas por sistema; `VITRINA_HOME` las redirige para pruebas).
 
 ## Órdenes de control (`vitrina ctl ...`)
-`edit`, `close`, `reload`, `quit`, `add TIPO [pequeno|mediano|grande]`, `theme auto|claro|oscuro`,
-`glass on|off`, y para pruebas automáticas sin tocar el ratón real: `click X Y [right]`,
-`drag X0 Y0 X1 Y1`, `scroll X Y DY`, `move X Y`, `type TEXTO`, `key esc|enter|back`, `menu ID`,
-`settings ID`, `layer top|bottom`. Las coordenadas son lógicas de pantalla.
+`edit`, `close`, `reload`, `quit`, `refresh`, `add TIPO [pequeno|mediano|grande]` (TIPO: nombre o
+`reloj|calendario|tiempo|monitor|baterias|notas|recordatorios|musica|fotos|ia`), `theme auto|claro|oscuro`,
+`glass on|off`, y para pruebas: `click X Y [right]`, `drag X0 Y0 X1 Y1`, `scroll X Y DY`, `move X Y`,
+`type TEXTO`, `key esc|enter|back`, `menu ID`, `settings ID`, `layer top|bottom`, `shot desk|over FICHERO`
+(solo Windows). Coordenadas lógicas.
 
 ## Cuidado
-- Los ficheros editados con Python en Windows: escribir con `newline='\n'` en los .sh (CRLF rompe bash).
+- Rutas de Windows en Python: usar cadenas raw o el Edit tool (`'\4'` se convirtió en un carácter de control).
+- Ficheros .sh con LF (`.gitattributes`).
 - La BC-250 la usa el usuario: las pruebas pintan en su escritorio. Volver a `layer bottom` al acabar.
-- KDE detecta tema claro/oscuro leyendo `[Colors:Window] BackgroundNormal` de `~/.config/kdeglobals`.
+- En el PC no abrir ventanas visibles: usar `scripts/win_test.sh` (fuera de pantalla).
+- Nunca imprimir tokens al depurar `ai.rs`.

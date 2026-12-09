@@ -1,17 +1,29 @@
 # Vitrina
 
-Widgets de escritorio estilo macOS para Linux (Wayland). Rust + wlr-layer-shell + wgpu (Vulkan), con
-su propio renderizador 2D (SDF) y tipografía Inter embebida; sin toolkits de interfaz.
+Widgets de escritorio estilo macOS para **Linux (Wayland)** y **Windows 10/11**. Rust + wgpu, con su
+propio renderizador 2D (SDF) y tipografía Inter embebida; sin toolkits de interfaz.
 
 Widgets: Reloj (ciudad y reloj mundial), Calendario, Tiempo (Open-Meteo), Monitor del sistema
-(CPU/GPU/RAM/temperatura), Baterías (mandos, ratones…), Notas, Recordatorios, Música (MPRIS) y Fotos.
+(CPU/GPU/RAM/temperatura), Baterías, Notas, Recordatorios, Música, Fotos y **Límites de IA**
+(lo que te queda de Claude, Codex y Antigravity en la ventana de 5 horas y en la semanal).
 
-- `vitrina` abre la galería («Editar widgets»): clic o arrastre para añadir, «−» para quitar.
+- Abre «Vitrina»/«Widgets» (o ejecuta `vitrina`) para la galería: clic o arrastre para añadir, «−» para quitar.
 - Arrastra los widgets en el escritorio; se alinean con los demás.
-- Clic derecho en un widget: tamaño, ajustes (ciudad), eliminar, fondo de vidrio (desenfoque de KWin), tema.
-- Datos en `~/.config/vitrina/` (`config.toml`, `notas.md`, `recordatorios.md`, `eventos.txt`).
+- Clic derecho en un widget: tamaño, ciudad, eliminar, fondo de vidrio, tema.
 
-Funciona en compositores con wlr-layer-shell (KDE Plasma 6, Hyprland, Sway, niri…). GNOME no lo soporta.
+## Instalar
 
-Compilar: `scripts/build_bc250.sh` (podman en la BC-250) o `cargo build --release` en `source/`.
-Instalar (sin root): `scripts/user/instalar.sh vitrina`. Más detalles en `docs/`.
+**Windows**: descarga `Vitrina-windows-x64.zip` de Releases, descomprime y abre `Vitrina.exe`. Se instala
+para tu usuario (sin administrador) en `%LOCALAPPDATA%\Programs\Vitrina`, aparece en el menú Inicio y
+arranca con Windows. Se desinstala desde Configuración → Aplicaciones. Datos en `%APPDATA%\Vitrina`.
+
+**Linux** (KDE Plasma 6, Hyprland, Sway, niri…; GNOME no tiene layer-shell): descarga
+`vitrina-linux-x86_64.tar.gz`, descomprime y ejecuta `./instalar.sh`. Datos en `~/.config/vitrina/`.
+
+## Límites de IA
+
+Lee, sin modificar nada, los inicios de sesión que ya tienes en el equipo:
+Claude Code (`~/.claude/.credentials.json`) o la app de escritorio de Claude en Windows, Codex
+(`~/.codex`) y Antigravity (mientras está abierto). Los tokens solo se envían al servicio que los emitió.
+
+Compilar: ver `docs/ARQUITECTURA.md`.

@@ -1,8 +1,9 @@
-//! wgpu (Vulkan) renderer: one pipeline, a glyph atlas, image textures, one canvas per layer surface.
+//! wgpu renderer: one pipeline, a glyph atlas, image textures, one canvas per surface.
+//! On Wayland a canvas presents to the layer surface; on Windows it renders off-screen and
+//! the frame is read back for UpdateLayeredWindow (per-pixel alpha, click-through).
 use crate::draw::{Inst, Painter};
 use crate::text::{Upload, ATLAS};
 use std::collections::HashMap;
-use std::ptr::NonNull;
 
 pub struct ImgData {
     pub w: u32,
@@ -17,9 +18,17 @@ struct ImgTex {
     bg: wgpu::BindGroup,
 }
 
+enum Out {
+    #[allow(dead_code)]
+    Surface { surface: wgpu::Surface<'static>, config: wgpu::SurfaceConfiguration },
+    #[allow(dead_code)]
+    Offscreen { tex: wgpu::Texture, buf: wgpu::Buffer, w: u32, h: u32 },
+}
+
 pub struct Canvas {
-    surface: wgpu::Surface<'static>,
-    config: wgpu::SurfaceConfiguration,
+    out: Out,
+    /// Off-screen canvases: the last frame, BGRA premultiplied, tightly packed rows.
+    pub pixels: Vec<u8>,
     uniform: wgpu::Buffer,
     bg0: wgpu::BindGroup,
     inst_buf: wgpu::Buffer,
@@ -43,16 +52,17 @@ pub struct Gpu {
 
 impl Gpu {
     pub fn new() -> Gpu {
-        let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor {
-            backends: wgpu::Backends::VULKAN | wgpu::Backends::GL,
-            ..Default::default()
-        });
+        #[cfg(windows)]
+        let (backends, power) = (wgpu::Backends::DX12 | wgpu::Backends::VULKAN, wgpu::PowerPreference::LowPower);
+        #[cfg(not(windows))]
+        let (backends, power) = (wgpu::Backends::VULKAN | wgpu::Backends::GL, wgpu::PowerPreference::HighPerformance);
+        let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor { backends, ..Default::default() });
         let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
-            power_preference: wgpu::PowerPreference::HighPerformance,
+            power_preference: power,
             compatible_surface: None,
             force_fallback_adapter: false,
         }))
-        .expect("no hay GPU compatible (Vulkan)");
+        .expect("no hay GPU compatible (Vulkan/DirectX 12)");
         crate::util::log(&format!("GPU: {} ({:?})", adapter.get_info().name, adapter.get_info().backend));
         let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
             label: Some("vitrina"),
@@ -233,8 +243,10 @@ impl Gpu {
     ///
     /// # Safety
     /// `display` and `surface` must be live libwayland pointers that outlive the canvas.
+    #[cfg(target_os = "linux")]
     pub unsafe fn create_canvas(&mut self, display: *mut std::ffi::c_void, surface: *mut std::ffi::c_void, w: u32, h: u32) -> Option<Canvas> {
         use raw_window_handle::{RawDisplayHandle, RawWindowHandle, WaylandDisplayHandle, WaylandWindowHandle};
+        use std::ptr::NonNull;
         let rd = RawDisplayHandle::Wayland(WaylandDisplayHandle::new(NonNull::new(display)?));
         let rw = RawWindowHandle::Wayland(WaylandWindowHandle::new(NonNull::new(surface)?));
         let surf = match self.instance.create_surface_unsafe(wgpu::SurfaceTargetUnsafe::RawHandle {
@@ -277,6 +289,39 @@ impl Gpu {
         };
         surf.configure(&self.device, &config);
         self.ensure_pipeline(format);
+        Some(self.make_canvas(Out::Surface { surface: surf, config }))
+    }
+
+    /// Creates an off-screen canvas whose frames are read back into `Canvas::pixels`.
+    #[allow(dead_code)]
+    pub fn create_offscreen(&mut self, w: u32, h: u32) -> Canvas {
+        let format = wgpu::TextureFormat::Bgra8Unorm;
+        self.ensure_pipeline(format);
+        let (tex, buf) = self.offscreen_targets(w.max(1), h.max(1));
+        self.make_canvas(Out::Offscreen { tex, buf, w: w.max(1), h: h.max(1) })
+    }
+
+    fn offscreen_targets(&self, w: u32, h: u32) -> (wgpu::Texture, wgpu::Buffer) {
+        let tex = self.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("offscreen"),
+            size: wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Bgra8Unorm,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+        let buf = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("readback"),
+            size: padded_row(w) as u64 * h as u64,
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+        (tex, buf)
+    }
+
+    fn make_canvas(&self, out: Out) -> Canvas {
         let uniform = self.device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("globals"),
             size: 16,
@@ -299,14 +344,26 @@ impl Gpu {
             usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
-        Some(Canvas { surface: surf, config, uniform, bg0, inst_buf, inst_cap })
+        Canvas { out, pixels: Vec::new(), uniform, bg0, inst_buf, inst_cap }
     }
 
     pub fn resize(&self, c: &mut Canvas, w: u32, h: u32) {
-        if c.config.width != w.max(1) || c.config.height != h.max(1) {
-            c.config.width = w.max(1);
-            c.config.height = h.max(1);
-            c.surface.configure(&self.device, &c.config);
+        let (w, h) = (w.max(1), h.max(1));
+        match &mut c.out {
+            Out::Surface { surface, config } => {
+                if config.width != w || config.height != h {
+                    config.width = w;
+                    config.height = h;
+                    surface.configure(&self.device, config);
+                }
+            }
+            Out::Offscreen { w: ow, h: oh, .. } => {
+                if *ow != w || *oh != h {
+                    let (tex, buf) = self.offscreen_targets(w, h);
+                    c.out = Out::Offscreen { tex, buf, w, h };
+                    c.pixels.clear();
+                }
+            }
         }
     }
 
@@ -340,16 +397,22 @@ impl Gpu {
     pub fn render(&mut self, c: &mut Canvas, p: &mut Painter) {
         let ups = std::mem::take(&mut p.text.uploads);
         self.upload_atlas(&ups);
-        let frame = match c.surface.get_current_texture() {
-            Ok(f) => f,
-            Err(e) => {
-                crate::util::log(&format!("get_current_texture: {e:?}"));
-                c.surface.configure(&self.device, &c.config);
-                match c.surface.get_current_texture() {
+        let (frame, size) = match &c.out {
+            Out::Surface { surface, config } => {
+                let f = match surface.get_current_texture() {
                     Ok(f) => f,
-                    Err(_) => return,
-                }
+                    Err(e) => {
+                        crate::util::log(&format!("get_current_texture: {e:?}"));
+                        surface.configure(&self.device, config);
+                        match surface.get_current_texture() {
+                            Ok(f) => f,
+                            Err(_) => return,
+                        }
+                    }
+                };
+                (Some(f), (config.width, config.height))
             }
+            Out::Offscreen { w, h, .. } => (None, (*w, *h)),
         };
         let n = p.insts.len() as u64;
         if n > c.inst_cap {
@@ -364,9 +427,13 @@ impl Gpu {
         if n > 0 {
             self.queue.write_buffer(&c.inst_buf, 0, bytemuck::cast_slice(&p.insts));
         }
-        let g: [f32; 4] = [c.config.width as f32, c.config.height as f32, 0.0, 0.0];
+        let g: [f32; 4] = [size.0 as f32, size.1 as f32, 0.0, 0.0];
         self.queue.write_buffer(&c.uniform, 0, bytemuck::cast_slice(&g));
-        let view = frame.texture.create_view(&Default::default());
+        let view = match (&frame, &c.out) {
+            (Some(f), _) => f.texture.create_view(&Default::default()),
+            (None, Out::Offscreen { tex, .. }) => tex.create_view(&Default::default()),
+            _ => return,
+        };
         let mut enc = self.device.create_command_encoder(&Default::default());
         {
             let mut rp = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -397,7 +464,40 @@ impl Gpu {
                 }
             }
         }
+        if let Out::Offscreen { tex, buf, w, h } = &c.out {
+            enc.copy_texture_to_buffer(
+                wgpu::TexelCopyTextureInfo { texture: tex, mip_level: 0, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All },
+                wgpu::TexelCopyBufferInfo {
+                    buffer: buf,
+                    layout: wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(padded_row(*w)), rows_per_image: Some(*h) },
+                },
+                wgpu::Extent3d { width: *w, height: *h, depth_or_array_layers: 1 },
+            );
+        }
         self.queue.submit(Some(enc.finish()));
-        frame.present();
+        match (frame, &c.out) {
+            (Some(f), _) => f.present(),
+            (None, Out::Offscreen { buf, w, h, .. }) => {
+                let slice = buf.slice(..);
+                slice.map_async(wgpu::MapMode::Read, |_| {});
+                let _ = self.device.poll(wgpu::PollType::wait_indefinitely());
+                let (w, h) = (*w as usize, *h as usize);
+                let pr = padded_row(w as u32) as usize;
+                {
+                    let data = slice.get_mapped_range();
+                    c.pixels.resize(w * h * 4, 0);
+                    for y in 0..h {
+                        c.pixels[y * w * 4..(y + 1) * w * 4].copy_from_slice(&data[y * pr..y * pr + w * 4]);
+                    }
+                }
+                buf.unmap();
+            }
+            _ => {}
+        }
     }
+}
+
+/// Bytes per row of a read-back buffer (wgpu wants multiples of 256).
+fn padded_row(w: u32) -> u32 {
+    (w * 4 + 255) / 256 * 256
 }

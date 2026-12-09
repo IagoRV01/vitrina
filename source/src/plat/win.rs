@@ -1,0 +1,908 @@
+//! Windows back-end. Two per-pixel-alpha layered windows cover the primary monitor's work area:
+//! the desktop window (kept at the bottom of the z-order, never activated) and, while a menu,
+//! the gallery or a settings panel is open, a topmost overlay that takes the keyboard.
+//! Frames are drawn off-screen with wgpu, read back and handed to UpdateLayeredWindow, which
+//! also makes every fully transparent pixel click-through.
+//!
+//! The window procedure never touches `App`: it queues events that the main loop applies, so
+//! re-entrant messages (sent while `App` is borrowed) are always safe.
+use crate::app::{App, Cursor, Key, Mode, Which, BTN_LEFT, BTN_RIGHT};
+use crate::data::{Msg, IMG_WALL};
+use crate::draw::Painter;
+use crate::gpu::Canvas;
+use crate::util::log;
+use std::cell::RefCell;
+use std::collections::VecDeque;
+use std::ffi::c_void;
+use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
+use std::sync::mpsc;
+use std::time::{Duration, Instant};
+use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM};
+use windows_sys::Win32::Graphics::Gdi::{
+    CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, GetDC, ReleaseDC, ScreenToClient, SelectObject, AC_SRC_ALPHA,
+    AC_SRC_OVER, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, BLENDFUNCTION, DIB_RGB_COLORS, HBITMAP, HDC, HGDIOBJ,
+};
+use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows_sys::Win32::System::Threading::GetCurrentThreadId;
+use windows_sys::Win32::UI::HiDpi::{GetDpiForWindow, SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2};
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+    ReleaseCapture, SetCapture, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT, VK_BACK, VK_ESCAPE, VK_RETURN,
+};
+use windows_sys::Win32::UI::WindowsAndMessaging::*;
+
+// ---------------------------------------------------------------- cross-thread wake-up
+/// Sender used by worker threads: queues the message and wakes the GUI thread.
+#[derive(Clone)]
+pub struct Tx {
+    tx: mpsc::Sender<Msg>,
+    tid: u32,
+}
+
+const WM_WAKE: u32 = WM_APP + 1;
+const WM_MOUSELEAVE: u32 = 0x02A3;
+
+impl Tx {
+    pub fn send(&self, m: Msg) -> Result<(), ()> {
+        self.tx.send(m).map_err(|_| ())?;
+        unsafe { PostThreadMessageW(self.tid, WM_WAKE, 0, 0) };
+        Ok(())
+    }
+}
+
+// ---------------------------------------------------------------- state
+pub struct Plat {
+    rx: mpsc::Receiver<Msg>,
+    /// test mode: windows live far off-screen and never take focus
+    offscreen: bool,
+    /// work area of the primary monitor, physical pixels
+    area: RECT,
+    dpi: u32,
+    wall_sent: Option<String>,
+}
+
+struct Dib {
+    dc: HDC,
+    bmp: HBITMAP,
+    old: HGDIOBJ,
+    bits: *mut u8,
+    w: u32,
+    h: u32,
+}
+
+impl Drop for Dib {
+    fn drop(&mut self) {
+        unsafe {
+            SelectObject(self.dc, self.old);
+            DeleteObject(self.bmp);
+            DeleteDC(self.dc);
+        }
+    }
+}
+
+pub struct Surf {
+    pub canvas: Option<Canvas>,
+    pub hwnd: HWND,
+    /// logical size
+    pub w: u32,
+    pub h: u32,
+    pub scale: f32,
+    pub frame_pending: Option<Instant>,
+    x: i32,
+    y: i32,
+    pw: u32,
+    ph: u32,
+    dib: Option<Dib>,
+}
+
+impl Drop for Surf {
+    fn drop(&mut self) {
+        self.dib = None;
+        unsafe { DestroyWindow(self.hwnd) };
+    }
+}
+
+enum Ev {
+    Motion(HWND, f32, f32),
+    Leave(HWND),
+    Press(HWND, u32, f32, f32),
+    Release(HWND, u32, f32, f32),
+    Scroll(HWND, f32, f32, f32),
+    Key(Key, Option<String>),
+    Display,
+    Wallpaper,
+    Quit,
+}
+
+thread_local! {
+    static EVENTS: RefCell<VecDeque<Ev>> = const { RefCell::new(VecDeque::new()) };
+    static TRACKING: RefCell<Vec<isize>> = const { RefCell::new(Vec::new()) };
+    static HIGH_SURROGATE: RefCell<Option<u16>> = const { RefCell::new(None) };
+}
+static DESK: AtomicIsize = AtomicIsize::new(0);
+static DESK_TOP: AtomicBool = AtomicBool::new(false);
+static CURSOR: AtomicIsize = AtomicIsize::new(0);
+
+fn push(e: Ev) {
+    EVENTS.with(|q| q.borrow_mut().push_back(e));
+}
+
+fn wide(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+fn lo(v: isize) -> i32 {
+    (v & 0xffff) as i16 as i32
+}
+
+fn hi(v: isize) -> i32 {
+    ((v >> 16) & 0xffff) as i16 as i32
+}
+
+// ---------------------------------------------------------------- window procedure
+unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    let is_desk = hwnd as isize == DESK.load(Ordering::Relaxed);
+    match msg {
+        WM_MOUSEMOVE => {
+            let key = hwnd as isize;
+            let tracked = TRACKING.with(|t| t.borrow().contains(&key));
+            if !tracked {
+                let mut tme = TRACKMOUSEEVENT { cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32, dwFlags: TME_LEAVE, hwndTrack: hwnd, dwHoverTime: 0 };
+                TrackMouseEvent(&mut tme);
+                TRACKING.with(|t| t.borrow_mut().push(key));
+            }
+            push(Ev::Motion(hwnd, lo(lp) as f32, hi(lp) as f32));
+            0
+        }
+        WM_MOUSELEAVE => {
+            let key = hwnd as isize;
+            TRACKING.with(|t| t.borrow_mut().retain(|k| *k != key));
+            push(Ev::Leave(hwnd));
+            0
+        }
+        WM_LBUTTONDOWN | WM_RBUTTONDOWN => {
+            SetCapture(hwnd);
+            let b = if msg == WM_LBUTTONDOWN { BTN_LEFT } else { BTN_RIGHT };
+            push(Ev::Press(hwnd, b, lo(lp) as f32, hi(lp) as f32));
+            0
+        }
+        WM_LBUTTONUP | WM_RBUTTONUP => {
+            ReleaseCapture();
+            let b = if msg == WM_LBUTTONUP { BTN_LEFT } else { BTN_RIGHT };
+            push(Ev::Release(hwnd, b, lo(lp) as f32, hi(lp) as f32));
+            0
+        }
+        WM_MOUSEWHEEL => {
+            let delta = hi(wp as isize) as f32 / 120.0;
+            let mut pt = POINT { x: lo(lp), y: hi(lp) };
+            ScreenToClient(hwnd, &mut pt);
+            push(Ev::Scroll(hwnd, pt.x as f32, pt.y as f32, -delta * 40.0));
+            0
+        }
+        WM_KEYDOWN | WM_SYSKEYDOWN => {
+            let k = match wp as u16 {
+                VK_ESCAPE => Some(Key::Escape),
+                VK_RETURN => Some(Key::Enter),
+                VK_BACK => Some(Key::Backspace),
+                _ => None,
+            };
+            if let Some(k) = k {
+                push(Ev::Key(k, None));
+                return 0;
+            }
+            DefWindowProcW(hwnd, msg, wp, lp)
+        }
+        WM_CHAR => {
+            let u = wp as u16;
+            if (0xD800..0xDC00).contains(&u) {
+                HIGH_SURROGATE.with(|h| *h.borrow_mut() = Some(u));
+            } else {
+                let units: Vec<u16> = match HIGH_SURROGATE.with(|h| h.borrow_mut().take()) {
+                    Some(h) if (0xDC00..0xE000).contains(&u) => vec![h, u],
+                    _ => vec![u],
+                };
+                let s = String::from_utf16_lossy(&units);
+                if s.chars().all(|c| !c.is_control()) {
+                    push(Ev::Key(Key::Other, Some(s)));
+                }
+            }
+            0
+        }
+        WM_SETCURSOR => {
+            if (lp & 0xffff) as u32 == HTCLIENT {
+                let c = CURSOR.load(Ordering::Relaxed);
+                SetCursor(if c != 0 { c as HCURSOR } else { LoadCursorW(std::ptr::null_mut(), IDC_ARROW) });
+                return 1;
+            }
+            DefWindowProcW(hwnd, msg, wp, lp)
+        }
+        WM_MOUSEACTIVATE if is_desk => MA_NOACTIVATE as LRESULT,
+        WM_WINDOWPOSCHANGING if is_desk && !DESK_TOP.load(Ordering::Relaxed) => {
+            // keep the widgets under every window, like a part of the wallpaper
+            let wp = &mut *(lp as *mut WINDOWPOS);
+            if wp.flags & SWP_NOZORDER == 0 {
+                wp.hwndInsertAfter = HWND_BOTTOM;
+            }
+            0
+        }
+        WM_DISPLAYCHANGE | WM_DPICHANGED => {
+            push(Ev::Display);
+            0
+        }
+        WM_SETTINGCHANGE => {
+            if wp as u32 == SPI_SETDESKWALLPAPER {
+                push(Ev::Wallpaper);
+            }
+            if wp as u32 == SPI_SETWORKAREA {
+                push(Ev::Display);
+            }
+            DefWindowProcW(hwnd, msg, wp, lp)
+        }
+        WM_CLOSE => {
+            if !is_desk {
+                push(Ev::Key(Key::Escape, None));
+            }
+            0
+        }
+        WM_ENDSESSION => {
+            if wp != 0 {
+                push(Ev::Quit);
+            }
+            0
+        }
+        _ => DefWindowProcW(hwnd, msg, wp, lp),
+    }
+}
+
+const CLASS: &str = "VitrinaWidgets";
+
+fn register_class() {
+    let name = wide(CLASS);
+    let wc = WNDCLASSEXW {
+        cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+        style: 0,
+        lpfnWndProc: Some(wndproc),
+        cbClsExtra: 0,
+        cbWndExtra: 0,
+        hInstance: unsafe { GetModuleHandleW(std::ptr::null()) },
+        hIcon: std::ptr::null_mut(),
+        hCursor: std::ptr::null_mut(),
+        hbrBackground: std::ptr::null_mut(),
+        lpszMenuName: std::ptr::null(),
+        lpszClassName: name.as_ptr(),
+        hIconSm: std::ptr::null_mut(),
+    };
+    unsafe { RegisterClassExW(&wc) };
+}
+
+fn work_area() -> RECT {
+    let mut r = RECT { left: 0, top: 0, right: 1920, bottom: 1080 };
+    unsafe { SystemParametersInfoW(SPI_GETWORKAREA, 0, &mut r as *mut RECT as *mut c_void, 0) };
+    r
+}
+
+// ---------------------------------------------------------------- start-up
+pub fn run(open_editor: bool) {
+    unsafe { SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
+    let tid = unsafe { GetCurrentThreadId() };
+    // make sure this thread has a message queue before anyone posts to it
+    let mut msg: MSG = unsafe { std::mem::zeroed() };
+    unsafe { PeekMessageW(&mut msg, std::ptr::null_mut(), 0, 0, PM_NOREMOVE) };
+    let (stx, rx) = mpsc::channel::<Msg>();
+    let tx = Tx { tx: stx, tid };
+    if let Err(e) = crate::ipc::serve(tx.clone()) {
+        log(&format!("control: {e}"));
+        if e.contains("ya hay") {
+            return;
+        }
+    }
+    register_class();
+    let offscreen = std::env::var_os("VITRINA_OFFSCREEN").is_some();
+    let plat = Plat { rx, offscreen, area: work_area(), dpi: 96, wall_sent: None };
+    let mut app = App::new(plat, tx, open_editor);
+    let desk = app.make_surf(true);
+    DESK.store(desk.hwnd as isize, Ordering::Relaxed);
+    app.plat.dpi = unsafe { GetDpiForWindow(desk.hwnd) }.max(96);
+    app.desk = Some(desk);
+    app.fit_surfaces();
+    app.desk_ready();
+    app.send_wallpaper();
+
+    while !app.exit {
+        while unsafe { PeekMessageW(&mut msg, std::ptr::null_mut(), 0, 0, PM_REMOVE) } != 0 {
+            if msg.message == WM_QUIT {
+                app.exit = true;
+            }
+            unsafe {
+                TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+        }
+        app.apply_events();
+        while let Ok(m) = app.plat.rx.try_recv() {
+            app.on_msg(m);
+        }
+        app.tick();
+        app.flush();
+        if app.exit {
+            break;
+        }
+        let now = chrono::Local::now();
+        let ms = 1000 - now.timestamp_subsec_millis().min(999) + 3;
+        unsafe { MsgWaitForMultipleObjectsEx(0, std::ptr::null(), ms, QS_ALLINPUT, MWMO_INPUTAVAILABLE) };
+    }
+    app.over = None;
+    app.desk = None;
+    crate::ipc::cleanup();
+}
+
+impl App {
+    fn make_surf(&mut self, desk: bool) -> Surf {
+        let a = self.plat.area;
+        let (pw, ph) = ((a.right - a.left).max(1) as u32, (a.bottom - a.top).max(1) as u32);
+        let (x, y) = if self.plat.offscreen { (-32000 + a.left, -32000 + a.top) } else { (a.left, a.top) };
+        let mut ex = WS_EX_LAYERED | WS_EX_TOOLWINDOW;
+        if desk || self.plat.offscreen {
+            ex |= WS_EX_NOACTIVATE;
+        }
+        if !desk {
+            ex |= WS_EX_TOPMOST;
+        }
+        let class = wide(CLASS);
+        let title = wide(if desk { "Vitrina" } else { "Vitrina — editor" });
+        let hwnd = unsafe {
+            CreateWindowExW(
+                ex,
+                class.as_ptr(),
+                title.as_ptr(),
+                WS_POPUP,
+                x,
+                y,
+                pw as i32,
+                ph as i32,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                GetModuleHandleW(std::ptr::null()),
+                std::ptr::null(),
+            )
+        };
+        if hwnd.is_null() {
+            log("no se pudo crear la ventana");
+        }
+        unsafe {
+            ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+            if desk {
+                SetWindowPos(hwnd, HWND_BOTTOM, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+            } else if !self.plat.offscreen {
+                SetForegroundWindow(hwnd);
+            }
+        }
+        let scale = self.plat.dpi.max(96) as f32 / 96.0;
+        let canvas = Some(self.gpu.create_offscreen(pw, ph));
+        Surf {
+            canvas,
+            hwnd,
+            w: (pw as f32 / scale).round() as u32,
+            h: (ph as f32 / scale).round() as u32,
+            scale,
+            frame_pending: None,
+            x,
+            y,
+            pw,
+            ph,
+            dib: None,
+        }
+    }
+
+    /// Re-reads the work area and DPI and resizes both windows to match.
+    fn fit_surfaces(&mut self) {
+        self.plat.area = work_area();
+        if let Some(d) = &self.desk {
+            self.plat.dpi = unsafe { GetDpiForWindow(d.hwnd) }.max(96);
+        }
+        let a = self.plat.area;
+        let (pw, ph) = ((a.right - a.left).max(1) as u32, (a.bottom - a.top).max(1) as u32);
+        let (x, y) = if self.plat.offscreen { (-32000 + a.left, -32000 + a.top) } else { (a.left, a.top) };
+        let scale = self.plat.dpi as f32 / 96.0;
+        for s in [self.desk.as_mut(), self.over.as_mut()].into_iter().flatten() {
+            s.scale = scale;
+            s.w = (pw as f32 / scale).round() as u32;
+            s.h = (ph as f32 / scale).round() as u32;
+            if s.pw != pw || s.ph != ph || s.x != x || s.y != y {
+                s.pw = pw;
+                s.ph = ph;
+                s.x = x;
+                s.y = y;
+                unsafe { SetWindowPos(s.hwnd, std::ptr::null_mut(), x, y, pw as i32, ph as i32, SWP_NOZORDER | SWP_NOACTIVATE) };
+                if let Some(c) = s.canvas.as_mut() {
+                    self.gpu.resize(c, pw, ph);
+                }
+            }
+        }
+        self.desk_dirty = true;
+        self.over_dirty = true;
+        self.region_dirty = true;
+    }
+
+    fn which_hwnd(&self, h: HWND) -> Which {
+        if self.desk.as_ref().map(|d| d.hwnd == h).unwrap_or(false) {
+            Which::Desk
+        } else if self.over.as_ref().map(|d| d.hwnd == h).unwrap_or(false) {
+            Which::Over
+        } else {
+            Which::None
+        }
+    }
+
+    fn apply_events(&mut self) {
+        loop {
+            let Some(e) = EVENTS.with(|q| q.borrow_mut().pop_front()) else { break };
+            let sc = |app: &App, h: HWND| -> (Which, f32) {
+                let w = app.which_hwnd(h);
+                let s = match w {
+                    Which::Desk => app.desk.as_ref().map(|s| s.scale),
+                    Which::Over => app.over.as_ref().map(|s| s.scale),
+                    Which::None => None,
+                };
+                (w, s.unwrap_or(1.0))
+            };
+            match e {
+                Ev::Motion(h, x, y) => {
+                    let (w, s) = sc(self, h);
+                    if w == Which::None {
+                        continue;
+                    }
+                    let (x, y) = (x / s, y / s);
+                    if self.ptr_on != w {
+                        self.ptr_on = w;
+                        self.cursor = None;
+                    }
+                    self.ptr = (x, y);
+                    self.on_motion(w, x, y);
+                }
+                Ev::Leave(h) => {
+                    if self.ptr_on == self.which_hwnd(h) {
+                        self.ptr_on = Which::None;
+                    }
+                }
+                Ev::Press(h, b, x, y) => {
+                    let (w, s) = sc(self, h);
+                    if w != Which::None {
+                        self.on_press(w, b, x / s, y / s);
+                    }
+                }
+                Ev::Release(h, b, x, y) => {
+                    let (w, s) = sc(self, h);
+                    if w != Which::None {
+                        self.on_release(w, b, x / s, y / s);
+                    }
+                }
+                Ev::Scroll(h, x, y, dy) => {
+                    let (w, s) = sc(self, h);
+                    if w != Which::None {
+                        self.on_scroll(w, x / s, y / s, 0.0, dy);
+                    }
+                }
+                Ev::Key(k, t) => self.on_key(k, t),
+                Ev::Display => self.fit_surfaces(),
+                Ev::Wallpaper => {
+                    self.plat.wall_sent = None;
+                    self.send_wallpaper();
+                }
+                Ev::Quit => self.exit = true,
+            }
+        }
+    }
+
+    pub fn set_cursor(&mut self, c: Cursor) {
+        if self.cursor == Some(c) {
+            return;
+        }
+        self.cursor = Some(c);
+        let id = match c {
+            Cursor::Default => IDC_ARROW,
+            Cursor::Pointer => IDC_HAND,
+            Cursor::Text => IDC_IBEAM,
+            Cursor::Grabbing => IDC_SIZEALL,
+        };
+        let h = unsafe { LoadCursorW(std::ptr::null_mut(), id) };
+        CURSOR.store(h as isize, Ordering::Relaxed);
+        if self.ptr_on != Which::None {
+            unsafe { SetCursor(h) };
+        }
+    }
+
+    /// Opens or closes the overlay window for the current mode.
+    pub fn plat_mode_changed(&mut self) {
+        if matches!(self.mode, Mode::Normal) {
+            self.over = None;
+            return;
+        }
+        match &self.over {
+            Some(o) => {
+                if !self.plat.offscreen {
+                    unsafe { SetForegroundWindow(o.hwnd) };
+                }
+            }
+            None => {
+                let s = self.make_surf(false);
+                self.over = Some(s);
+            }
+        }
+        self.over_dirty = true;
+    }
+
+    pub fn plat_tick(&mut self) {}
+
+    /// Windows hit-tests layered windows by their alpha, so no input region is needed.
+    pub fn update_regions(&mut self) {}
+
+    pub fn set_desk_top(&mut self, top: bool) {
+        DESK_TOP.store(top, Ordering::Relaxed);
+        if let Some(d) = &self.desk {
+            unsafe {
+                if top {
+                    SetWindowPos(d.hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+                } else {
+                    SetWindowPos(d.hwnd, HWND_NOTOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+                    SetWindowPos(d.hwnd, HWND_BOTTOM, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+                }
+            }
+        }
+        self.desk_dirty = true;
+    }
+
+    /// Renders off-screen and pushes the pixels to the layered window.
+    pub fn present(&mut self, which: Which, p: &mut Painter) {
+        let surf = match which {
+            Which::Desk => self.desk.as_mut(),
+            _ => self.over.as_mut(),
+        };
+        let Some(s) = surf else { return };
+        let Some(c) = s.canvas.as_mut() else { return };
+        self.gpu.render(c, p);
+        if c.pixels.len() != (s.pw * s.ph * 4) as usize {
+            return;
+        }
+        unsafe {
+            let screen = GetDC(std::ptr::null_mut());
+            if s.dib.as_ref().map(|d| d.w != s.pw || d.h != s.ph).unwrap_or(true) {
+                s.dib = None;
+                let dc = CreateCompatibleDC(screen);
+                let mut bmi: BITMAPINFO = std::mem::zeroed();
+                bmi.bmiHeader = BITMAPINFOHEADER {
+                    biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                    biWidth: s.pw as i32,
+                    biHeight: -(s.ph as i32),
+                    biPlanes: 1,
+                    biBitCount: 32,
+                    biCompression: BI_RGB,
+                    biSizeImage: 0,
+                    biXPelsPerMeter: 0,
+                    biYPelsPerMeter: 0,
+                    biClrUsed: 0,
+                    biClrImportant: 0,
+                };
+                let mut bits: *mut c_void = std::ptr::null_mut();
+                let bmp = CreateDIBSection(dc, &bmi, DIB_RGB_COLORS, &mut bits, std::ptr::null_mut(), 0);
+                if bmp.is_null() || bits.is_null() {
+                    DeleteDC(dc);
+                    ReleaseDC(std::ptr::null_mut(), screen);
+                    log("CreateDIBSection falló");
+                    return;
+                }
+                let old = SelectObject(dc, bmp);
+                s.dib = Some(Dib { dc, bmp, old, bits: bits as *mut u8, w: s.pw, h: s.ph });
+            }
+            let d = s.dib.as_ref().unwrap();
+            std::ptr::copy_nonoverlapping(c.pixels.as_ptr(), d.bits, c.pixels.len());
+            let blend = BLENDFUNCTION { BlendOp: AC_SRC_OVER as u8, BlendFlags: 0, SourceConstantAlpha: 255, AlphaFormat: AC_SRC_ALPHA as u8 };
+            let pos = POINT { x: s.x, y: s.y };
+            let size = SIZE { cx: s.pw as i32, cy: s.ph as i32 };
+            let src = POINT { x: 0, y: 0 };
+            if UpdateLayeredWindow(s.hwnd, screen, &pos, &size, d.dc, &src, 0, &blend, ULW_ALPHA) == 0 {
+                log("UpdateLayeredWindow falló");
+            }
+            ReleaseDC(std::ptr::null_mut(), screen);
+        }
+    }
+
+    /// `ctl shot desk|over FILE.png`: the last frame, composited over the wallpaper.
+    pub fn shot(&mut self, which: Which, path: &str) -> Result<(), String> {
+        let s = match which {
+            Which::Desk => self.desk.as_ref(),
+            _ => self.over.as_ref(),
+        }
+        .ok_or("no hay superficie")?;
+        let c = s.canvas.as_ref().ok_or("sin lienzo")?;
+        let (w, h) = (s.pw, s.ph);
+        if c.pixels.len() != (w * h * 4) as usize {
+            return Err("todavía no hay fotograma".into());
+        }
+        let mut bg = wallpaper_image(w, h, &self.plat).unwrap_or_else(|| image::RgbaImage::from_pixel(w, h, image::Rgba([90, 110, 140, 255])));
+        // the desktop window lies over the wallpaper; the overlay also over the desktop widgets
+        let mut layers = Vec::new();
+        if which == Which::Over {
+            if let Some(dc) = self.desk.as_ref().and_then(|d| d.canvas.as_ref()) {
+                layers.push(&dc.pixels);
+            }
+        }
+        layers.push(&c.pixels);
+        for px in layers {
+            if px.len() != (w * h * 4) as usize {
+                continue;
+            }
+            for (i, o) in bg.pixels_mut().enumerate() {
+                let b = &px[i * 4..i * 4 + 4];
+                let a = b[3] as f32 / 255.0;
+                for (k, src) in [b[2], b[1], b[0]].iter().enumerate() {
+                    o[k] = (*src as f32 + o[k] as f32 * (1.0 - a)).round().min(255.0) as u8;
+                }
+            }
+        }
+        bg.save(path).map_err(|e| e.to_string())
+    }
+
+    /// Decodes and blurs the wallpaper in the background; it arrives as image IMG_WALL.
+    fn send_wallpaper(&mut self) {
+        let path = wallpaper_path();
+        if self.plat.wall_sent.as_deref() == Some(path.as_str()) {
+            return;
+        }
+        self.plat.wall_sent = Some(path);
+        let tx = self.tx.clone();
+        let (w, h) = (((self.plat.area.right - self.plat.area.left) / 6).max(8) as u32, ((self.plat.area.bottom - self.plat.area.top) / 6).max(8) as u32);
+        let geo = WallGeo { area: self.plat.area };
+        std::thread::spawn(move || {
+            if let Some(img) = wallpaper_scaled(w, h, &geo) {
+                let mut img = img;
+                for _ in 0..3 {
+                    box_blur(&mut img, 5);
+                }
+                let _ = tx.send(Msg::Image { id: IMG_WALL, w: img.width(), h: img.height(), rgba: img.into_raw() });
+            }
+        });
+    }
+}
+
+struct WallGeo {
+    area: RECT,
+}
+
+fn wallpaper_path() -> String {
+    let mut buf = [0u16; 520];
+    unsafe { SystemParametersInfoW(SPI_GETDESKWALLPAPER, buf.len() as u32, buf.as_mut_ptr() as *mut c_void, 0) };
+    let n = buf.iter().position(|c| *c == 0).unwrap_or(0);
+    String::from_utf16_lossy(&buf[..n])
+}
+
+/// The wallpaper as Windows shows it with "Fill" (cover the monitor), cropped to the work area
+/// and scaled to w×h. Solid-colour desktops give a flat image.
+fn wallpaper_scaled(w: u32, h: u32, geo: &WallGeo) -> Option<image::RgbaImage> {
+    let path = wallpaper_path();
+    let mon = monitor_rect();
+    let (mw, mh) = ((mon.right - mon.left).max(1) as f32, (mon.bottom - mon.top).max(1) as f32);
+    let img = if path.is_empty() {
+        None
+    } else {
+        image::ImageReader::open(&path).ok().and_then(|r| r.with_guessed_format().ok()).and_then(|r| r.decode().ok())
+    };
+    let Some(img) = img else {
+        let c = reg_string(r"Control Panel\Colors", "Background")
+            .map(|s| s.split_whitespace().filter_map(|v| v.parse::<u8>().ok()).collect::<Vec<u8>>())
+            .filter(|v| v.len() == 3)
+            .unwrap_or(vec![0, 0, 0]);
+        return Some(image::RgbaImage::from_pixel(w, h, image::Rgba([c[0], c[1], c[2], 255])));
+    };
+    let (iw, ih) = (img.width() as f32, img.height() as f32);
+    let s = (mw / iw).max(mh / ih);
+    // area of the work area inside the scaled image
+    let ox = (iw * s - mw) / 2.0 + (geo.area.left - mon.left) as f32;
+    let oy = (ih * s - mh) / 2.0 + (geo.area.top - mon.top) as f32;
+    let (aw, ah) = ((geo.area.right - geo.area.left) as f32, (geo.area.bottom - geo.area.top) as f32);
+    let crop = img.crop_imm((ox / s).max(0.0) as u32, (oy / s).max(0.0) as u32, (aw / s).max(1.0) as u32, (ah / s).max(1.0) as u32);
+    Some(crop.resize_exact(w, h, image::imageops::FilterType::Triangle).to_rgba8())
+}
+
+fn wallpaper_image(w: u32, h: u32, plat: &Plat) -> Option<image::RgbaImage> {
+    wallpaper_scaled(w, h, &WallGeo { area: plat.area })
+}
+
+fn monitor_rect() -> RECT {
+    unsafe { RECT { left: 0, top: 0, right: GetSystemMetrics(SM_CXSCREEN), bottom: GetSystemMetrics(SM_CYSCREEN) } }
+}
+
+fn box_blur(img: &mut image::RgbaImage, r: i32) {
+    let (w, h) = (img.width() as i32, img.height() as i32);
+    let src = img.clone();
+    let get = |x: i32, y: i32| src.get_pixel(x.clamp(0, w - 1) as u32, y.clamp(0, h - 1) as u32).0;
+    let mut tmp = image::RgbaImage::new(w as u32, h as u32);
+    for y in 0..h {
+        let mut acc = [0i32; 4];
+        for x in -r..=r {
+            let p = get(x, y);
+            for k in 0..4 {
+                acc[k] += p[k] as i32;
+            }
+        }
+        for x in 0..w {
+            let n = (2 * r + 1) as i32;
+            tmp.put_pixel(x as u32, y as u32, image::Rgba([(acc[0] / n) as u8, (acc[1] / n) as u8, (acc[2] / n) as u8, 255]));
+            let (a, b) = (get(x - r, y), get(x + r + 1, y));
+            for k in 0..4 {
+                acc[k] += b[k] as i32 - a[k] as i32;
+            }
+        }
+    }
+    let get2 = |x: i32, y: i32| tmp.get_pixel(x as u32, y.clamp(0, h - 1) as u32).0;
+    for x in 0..w {
+        let mut acc = [0i32; 4];
+        for y in -r..=r {
+            let p = get2(x, y);
+            for k in 0..4 {
+                acc[k] += p[k] as i32;
+            }
+        }
+        for y in 0..h {
+            let n = (2 * r + 1) as i32;
+            img.put_pixel(x as u32, y as u32, image::Rgba([(acc[0] / n) as u8, (acc[1] / n) as u8, (acc[2] / n) as u8, 255]));
+            let (a, b) = (get2(x, y - r), get2(x, y + r + 1));
+            for k in 0..4 {
+                acc[k] += b[k] as i32 - a[k] as i32;
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------- small OS helpers
+pub fn shell_open(target: &str) {
+    use windows_sys::Win32::UI::Shell::ShellExecuteW;
+    let (op, t) = (wide("open"), wide(target));
+    unsafe { ShellExecuteW(std::ptr::null_mut(), op.as_ptr(), t.as_ptr(), std::ptr::null(), std::ptr::null(), SW_SHOWNORMAL) };
+}
+
+pub fn allow_foreground(pid: u32) {
+    unsafe { AllowSetForegroundWindow(pid) };
+}
+
+pub fn reg_dword(path: &str, name: &str) -> Option<u32> {
+    use windows_sys::Win32::System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_DWORD};
+    let (p, n) = (wide(path), wide(name));
+    let mut v: u32 = 0;
+    let mut sz = 4u32;
+    let r = unsafe { RegGetValueW(HKEY_CURRENT_USER, p.as_ptr(), n.as_ptr(), RRF_RT_REG_DWORD, std::ptr::null_mut(), &mut v as *mut u32 as *mut c_void, &mut sz) };
+    (r == 0).then_some(v)
+}
+
+pub fn reg_string(path: &str, name: &str) -> Option<String> {
+    use windows_sys::Win32::System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_SZ};
+    let (p, n) = (wide(path), wide(name));
+    let mut buf = [0u16; 1024];
+    let mut sz = (buf.len() * 2) as u32;
+    let r = unsafe { RegGetValueW(HKEY_CURRENT_USER, p.as_ptr(), n.as_ptr(), RRF_RT_REG_SZ, std::ptr::null_mut(), buf.as_mut_ptr() as *mut c_void, &mut sz) };
+    if r != 0 {
+        return None;
+    }
+    let n = buf.iter().position(|c| *c == 0).unwrap_or(0);
+    Some(String::from_utf16_lossy(&buf[..n]))
+}
+
+fn reg_set(path: &str, name: &str, value: Option<&str>) -> bool {
+    use windows_sys::Win32::System::Registry::{RegDeleteKeyValueW, RegSetKeyValueW, HKEY_CURRENT_USER, REG_SZ};
+    let (p, n) = (wide(path), wide(name));
+    let r = unsafe {
+        match value {
+            Some(v) => {
+                let w = wide(v);
+                RegSetKeyValueW(HKEY_CURRENT_USER, p.as_ptr(), n.as_ptr(), REG_SZ, w.as_ptr() as *const c_void, (w.len() * 2) as u32)
+            }
+            None => RegDeleteKeyValueW(HKEY_CURRENT_USER, p.as_ptr(), n.as_ptr()),
+        }
+    };
+    r == 0
+}
+
+/// Command-line output for a GUI-subsystem exe started from a console.
+pub fn attach_console() {
+    use windows_sys::Win32::System::Console::{AttachConsole, ATTACH_PARENT_PROCESS};
+    unsafe { AttachConsole(ATTACH_PARENT_PROCESS) };
+}
+
+// ---------------------------------------------------------------- install / uninstall
+const RUN_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
+const UNINSTALL_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Uninstall\Vitrina";
+
+pub fn install_dir() -> std::path::PathBuf {
+    std::path::PathBuf::from(std::env::var_os("LOCALAPPDATA").unwrap_or_default()).join("Programs").join("Vitrina")
+}
+
+fn start_menu_link() -> std::path::PathBuf {
+    std::path::PathBuf::from(std::env::var_os("APPDATA").unwrap_or_default())
+        .join(r"Microsoft\Windows\Start Menu\Programs")
+        .join("Vitrina.lnk")
+}
+
+/// True when this exe is the installed copy.
+pub fn is_installed_copy() -> bool {
+    let me = std::env::current_exe().ok().and_then(|p| p.canonicalize().ok());
+    let inst = install_dir().join("Vitrina.exe").canonicalize().ok();
+    me.is_some() && me == inst
+}
+
+fn powershell(script: &str) -> bool {
+    use std::os::windows::process::CommandExt;
+    std::process::Command::new("powershell.exe")
+        .args(["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", script])
+        .creation_flags(0x0800_0000)
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false)
+}
+
+/// Copies the exe to %LOCALAPPDATA%\Programs\Vitrina, adds it to the Start menu, to the
+/// apps list in Settings and to the programs started with Windows. No admin rights needed.
+pub fn install() -> Result<std::path::PathBuf, String> {
+    let me = std::env::current_exe().map_err(|e| e.to_string())?;
+    let dir = install_dir();
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    let exe = dir.join("Vitrina.exe");
+    // an older copy may be running: ask it to quit and wait for the file to be free
+    if crate::ipc::send("quit").is_ok() {
+        std::thread::sleep(Duration::from_millis(800));
+    }
+    let mut copied = false;
+    for _ in 0..20 {
+        if std::fs::copy(&me, &exe).is_ok() {
+            copied = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(250));
+    }
+    if !copied {
+        return Err(format!("no se pudo copiar a {}", exe.display()));
+    }
+    let exe_s = exe.to_string_lossy().to_string();
+    let link = start_menu_link();
+    let ps = format!(
+        "$s=(New-Object -ComObject WScript.Shell).CreateShortcut('{}');$s.TargetPath='{}';$s.WorkingDirectory='{}';$s.Description='Widgets de escritorio';$s.IconLocation='{},0';$s.Save()",
+        link.to_string_lossy().replace('\'', "''"),
+        exe_s.replace('\'', "''"),
+        dir.to_string_lossy().replace('\'', "''"),
+        exe_s.replace('\'', "''")
+    );
+    if !powershell(&ps) {
+        log("no se pudo crear el acceso del menú Inicio");
+    }
+    reg_set(RUN_KEY, "Vitrina", Some(&format!("\"{exe_s}\" --daemon")));
+    reg_set(UNINSTALL_KEY, "DisplayName", Some("Vitrina"));
+    reg_set(UNINSTALL_KEY, "DisplayVersion", Some(env!("CARGO_PKG_VERSION")));
+    reg_set(UNINSTALL_KEY, "Publisher", Some("Iago RV"));
+    reg_set(UNINSTALL_KEY, "DisplayIcon", Some(&exe_s));
+    reg_set(UNINSTALL_KEY, "InstallLocation", Some(&dir.to_string_lossy()));
+    reg_set(UNINSTALL_KEY, "UninstallString", Some(&format!("\"{exe_s}\" --desinstalar")));
+    Ok(exe)
+}
+
+/// Removes what `install` added. `all` also deletes the settings, notes and caches.
+pub fn uninstall(all: bool) {
+    let _ = crate::ipc::send("quit");
+    reg_set(RUN_KEY, "Vitrina", None);
+    {
+        use windows_sys::Win32::System::Registry::{RegDeleteTreeW, HKEY_CURRENT_USER};
+        let k = wide(UNINSTALL_KEY);
+        unsafe { RegDeleteTreeW(HKEY_CURRENT_USER, k.as_ptr()) };
+    }
+    let _ = std::fs::remove_file(start_menu_link());
+    if all {
+        let _ = std::fs::remove_dir_all(crate::util::config_dir());
+        let _ = std::fs::remove_dir_all(crate::util::runtime_dir());
+    }
+    // the running exe cannot delete itself: let a hidden shell do it a moment later
+    let dir = install_dir();
+    if dir.exists() {
+        use std::os::windows::process::CommandExt;
+        let _ = std::process::Command::new("cmd.exe")
+            .args(["/C", &format!("ping -n 3 127.0.0.1 >NUL & rmdir /S /Q \"{}\"", dir.display())])
+            .creation_flags(0x0800_0000)
+            .spawn();
+    }
+}

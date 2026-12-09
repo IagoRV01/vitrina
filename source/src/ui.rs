@@ -1,6 +1,5 @@
 //! Behaviour: modes (desktop, context menu, widget gallery, widget settings), input, layout and rendering.
 use crate::app::*;
-use smithay_client_toolkit::shell::WaylandSurface;
 use crate::config::{self, Kind, Place, Size, WidgetCfg, KINDS};
 use crate::data::{self, Msg, MusicCmd, PhotoReq};
 use crate::draw::{Align, Painter};
@@ -11,8 +10,6 @@ use crate::theme::Theme;
 use crate::util::*;
 use crate::widgets::{self, dims, Act, Ctx, GAP, SMALL};
 use chrono::{Local, Timelike};
-use smithay_client_toolkit::seat::keyboard::Keysym;
-use smithay_client_toolkit::seat::pointer::CursorIcon;
 use std::time::{Duration, Instant};
 
 const MENU_ITEM_H: f32 = 24.0;
@@ -71,7 +68,9 @@ impl App {
     }
 
     pub fn ctx(&self) -> Ctx<'_> {
-        Ctx { now: Local::now(), th: &self.theme, d: &self.data, cfg: &self.cfg, imgs: &self.images, glass: self.cfg.vidrio }
+        // Windows has no compositor blur: glass cards show the blurred wallpaper behind them
+        let wall = if cfg!(windows) && self.cfg.vidrio && self.images.contains_key(&data::IMG_WALL) { Some(self.screen()) } else { None };
+        Ctx { now: Local::now(), th: &self.theme, d: &self.data, cfg: &self.cfg, imgs: &self.images, glass: self.cfg.vidrio, wall }
     }
 
     fn tm(&self) -> &TextSys {
@@ -258,6 +257,12 @@ impl App {
                     }
                 }
             }
+            Msg::Ai(v) => {
+                if v == self.data.ai {
+                    return;
+                }
+                self.data.ai = v;
+            }
             Msg::DefaultPlace(p) => {
                 if self.cfg.ubicacion.is_none() {
                     log(&format!("ubicación por defecto: {}, {}", p.nombre, p.pais));
@@ -287,7 +292,8 @@ impl App {
                 self.after_cfg_change();
             }
             "add" | "anadir" => {
-                let kind = KINDS.iter().copied().find(|k| fold(widgets::name(*k)) == fold(parts.get(1).unwrap_or(&"")));
+                let want = fold(parts.get(1).unwrap_or(&""));
+                let kind = KINDS.iter().copied().find(|k| fold(widgets::name(*k)) == want || format!("{k:?}").to_lowercase() == want);
                 let size = match parts.get(2).copied().unwrap_or("") {
                     "mediano" | "m" => Size::Mediano,
                     "grande" | "l" | "g" => Size::Grande,
@@ -321,13 +327,13 @@ impl App {
             "type" | "escribir" => {
                 let t = cmd.splitn(2, ' ').nth(1).unwrap_or("");
                 for c in t.chars() {
-                    self.on_key(Keysym::NoSymbol, Some(c.to_string()));
+                    self.on_key(Key::Other, Some(c.to_string()));
                 }
             }
             "key" => match parts.get(1).copied() {
-                Some("esc") => self.on_key(Keysym::Escape, None),
-                Some("enter") => self.on_key(Keysym::Return, None),
-                Some("back") => self.on_key(Keysym::BackSpace, None),
+                Some("esc") => self.on_key(Key::Escape, None),
+                Some("enter") => self.on_key(Key::Enter, None),
+                Some("back") => self.on_key(Key::Backspace, None),
                 _ => {}
             },
             // synthetic pointer for tests: click X Y [right] on the surface that is on top
@@ -358,15 +364,17 @@ impl App {
                 let which = if self.over.is_some() { Which::Over } else { Which::Desk };
                 self.on_motion(which, num(1), num(2));
             }
-            "layer" | "capa" => {
-                use smithay_client_toolkit::shell::wlr_layer::Layer;
-                use smithay_client_toolkit::shell::WaylandSurface;
-                let l = if parts.get(1) == Some(&"top") { Layer::Top } else { Layer::Bottom };
-                if let Some(d) = &self.desk {
-                    d.layer.set_layer(l);
-                    d.layer.wl_surface().commit();
+            "layer" | "capa" => self.set_desk_top(parts.get(1) == Some(&"top")),
+            // test screenshot of a surface (Windows: from the last rendered frame)
+            "shot" | "captura" => {
+                let which = if parts.get(1) == Some(&"over") { Which::Over } else { Which::Desk };
+                let path = parts.get(2).copied().unwrap_or("vitrina.png");
+                if let Err(e) = self.shot(which, path) {
+                    log(&format!("captura: {e}"));
                 }
-                self.desk_dirty = true;
+            }
+            "refresh" | "actualizar" => {
+                let _ = self.workers.ai.send(());
             }
             other => log(&format!("orden desconocida: {other}")),
         }
@@ -375,7 +383,9 @@ impl App {
     pub fn reload_files(&mut self, force: bool) {
         let today = Local::now().date_naive();
         let mut changed = false;
-        for p in [config::notes_path(), config::reminders_path(), config::events_path(), crate::theme::kdeglobals_path()] {
+        let mut watched = vec![config::notes_path(), config::reminders_path(), config::events_path()];
+        watched.extend(crate::theme::watch_path());
+        for p in watched {
             let mt = std::fs::metadata(&p).and_then(|m| m.modified()).ok();
             let old = self.mtimes.get(&p).copied();
             if force || mt != old {
@@ -421,15 +431,23 @@ impl App {
             self.last_min = min;
             self.desk_dirty = true;
         }
-        if self.desk.is_none() && self.desk_retry.map(|t| Instant::now() >= t).unwrap_or(false) {
-            use smithay_client_toolkit::shell::wlr_layer::{KeyboardInteractivity, Layer};
-            self.desk_retry = None;
-            self.desk = Some(self.make_surf(Layer::Bottom, KeyboardInteractivity::None, "vitrina"));
-        }
+        self.plat_tick();
         if self.last_check.elapsed() > Duration::from_secs(2) {
             self.last_check = Instant::now();
             self.reload_files(false);
             self.request_photos();
+            // Windows has no colour-scheme file to watch: poll the setting instead
+            if crate::theme::watch_path().is_none() {
+                let dark = crate::theme::system_is_dark();
+                if dark != self.dark_sys {
+                    self.dark_sys = dark;
+                    if self.cfg.apariencia == "auto" {
+                        self.theme = Theme::resolve("auto");
+                        self.desk_dirty = true;
+                        self.over_dirty = true;
+                    }
+                }
+            }
         }
         // debounced city search
         let mut search: Option<(u64, String)> = None;
@@ -456,7 +474,7 @@ impl App {
 
     fn request_photos(&mut self) {
         let hour = (Local::now().timestamp() / 3600) as u64;
-        let scale = self.desk.as_ref().map(|d| d.scale).unwrap_or(1) as f32;
+        let scale = self.desk.as_ref().map(|d| d.scale).unwrap_or(1.0);
         let reqs: Vec<PhotoReq> = self
             .cfg
             .widgets
@@ -495,7 +513,7 @@ impl App {
                 self.data.reminders = data::load_reminders();
                 self.desk_dirty = true;
             }
-            Act::Open(p) => spawn("xdg-open", &[&p.to_string_lossy()]),
+            Act::Open(p) => open_path(&p),
             Act::NextPhoto(id) => {
                 if let Some(w) = self.widget_mut(id) {
                     w.semilla = w.semilla.wrapping_add(1);
@@ -503,7 +521,10 @@ impl App {
                 self.cfg.save();
                 self.request_photos();
             }
-            Act::Launch(cmd, args) => spawn(cmd, args),
+            Act::Launch(cmd, args) => launch(cmd, args),
+            Act::Refresh => {
+                let _ = self.workers.ai.send(());
+            }
         }
     }
 
@@ -536,7 +557,10 @@ impl App {
             }
             MenuAct::NextPhoto(id) => self.run_act(Act::NextPhoto(id)),
             MenuAct::Open(p) => self.run_act(Act::Open(p)),
-            MenuAct::Launch(c) => spawn(c, &[]),
+            MenuAct::Launch(c) => launch(c, &[]),
+            MenuAct::Refresh => {
+                let _ = self.workers.ai.send(());
+            }
         }
         self.set_mode(back);
     }
@@ -556,6 +580,7 @@ impl App {
                     Kind::Recordatorios => push("Abrir recordatorios".into(), MenuAct::Open(config::reminders_path()), false, false),
                     Kind::Calendario => push("Abrir eventos".into(), MenuAct::Open(config::events_path()), false, false),
                     Kind::Fotos => push("Siguiente foto".into(), MenuAct::NextPhoto(id), false, false),
+                    Kind::Ia => push("Actualizar ahora".into(), MenuAct::Refresh, false, false),
                     Kind::Monitor => push("Abrir Monitor del sistema".into(), MenuAct::Launch("plasma-systemmonitor"), false, false),
                     _ => {}
                 }
@@ -1032,7 +1057,7 @@ impl App {
             Which::None => None,
         }
         .filter(|s| s.canvas.is_some())
-        .map(|s| s.scale as f32);
+        .map(|s| s.scale);
         let Some(scale) = scale else { return };
         let mut text = self.text.take().unwrap();
         let mut p = Painter::new(&mut text, scale);
@@ -1040,21 +1065,18 @@ impl App {
         let me: &App = self;
         match which {
             Which::Desk => me.draw_desk(&mut p),
-            _ => me.draw_over(&mut p),
-        }
-        let overflow = p.text.overflow;
-        let surf = match which {
-            Which::Desk => self.desk.as_mut(),
-            _ => self.over.as_mut(),
-        };
-        if let Some(s) = surf {
-            if let Some(c) = s.canvas.as_mut() {
-                let ws = s.layer.wl_surface().clone();
-                ws.frame(&self.qh, ws.clone());
-                s.frame_pending = Some(Instant::now());
-                self.gpu.render(c, &mut p);
+            _ => {
+                // Windows: layered windows let clicks through fully transparent pixels, so the
+                // overlay gets an invisible floor to catch clicks outside the menu or panels
+                if cfg!(windows) {
+                    let (sw, sh) = me.screen();
+                    p.rrect(Rect::new(0.0, 0.0, sw, sh), 0.0, [0.0, 0.0, 0.0, 0.006]);
+                }
+                me.draw_over(&mut p)
             }
         }
+        let overflow = p.text.overflow;
+        self.present(which, &mut p);
         drop(p);
         self.text = Some(text);
         if overflow {
@@ -1066,17 +1088,17 @@ impl App {
     }
 
     // ------------------------------------------------------------ input
-    pub fn on_key(&mut self, sym: Keysym, utf8: Option<String>) {
+    pub fn on_key(&mut self, sym: Key, utf8: Option<String>) {
         let typed: Option<String> = utf8.filter(|s| !s.is_empty() && s.chars().all(|c| !c.is_control()));
         match &mut self.mode {
             Mode::Settings(st) => {
-                if sym == Keysym::Escape {
+                if sym == Key::Escape {
                     self.set_mode(Mode::Normal);
                     return;
                 }
-                if sym == Keysym::BackSpace {
+                if sym == Key::Backspace {
                     st.query.pop();
-                } else if sym == Keysym::Return || sym == Keysym::KP_Enter {
+                } else if sym == Key::Enter {
                     st.last_key = Instant::now() - Duration::from_secs(1);
                     if let Some(first) = st.results.first().cloned() {
                         let (id, slot) = (st.wid, st.slot);
@@ -1093,13 +1115,13 @@ impl App {
                 self.over_dirty = true;
             }
             Mode::Edit => {
-                if sym == Keysym::Escape {
+                if sym == Key::Escape {
                     if self.gal_query.is_empty() {
                         self.set_mode(Mode::Normal);
                     } else {
                         self.gal_query.clear();
                     }
-                } else if sym == Keysym::BackSpace {
+                } else if sym == Key::Backspace {
                     self.gal_query.pop();
                     self.gal_scroll = 0.0;
                 } else if let Some(t) = typed {
@@ -1109,7 +1131,7 @@ impl App {
                 self.over_dirty = true;
             }
             Mode::Menu(_) => {
-                if sym == Keysym::Escape {
+                if sym == Key::Escape {
                     let back = if let Mode::Menu(m) = &self.mode { m.from_edit } else { false };
                     self.set_mode(if back { Mode::Edit } else { Mode::Normal });
                 }
@@ -1199,7 +1221,7 @@ impl App {
         if let Some(d) = &mut self.drag {
             d.x = x - d.gx;
             d.y = y - d.gy;
-            self.set_cursor(CursorIcon::Grabbing);
+            self.set_cursor(Cursor::Grabbing);
             match which {
                 Which::Desk => self.desk_dirty = true,
                 _ => self.over_dirty = true,
@@ -1225,9 +1247,9 @@ impl App {
             _ => {}
         }
         let icon = match t {
-            Target::Preview(..) | Target::Badge(_) | Target::Done | Target::Category(_) | Target::SetResult(_) | Target::SetSlot(_) => CursorIcon::Pointer,
-            Target::Search => CursorIcon::Text,
-            _ => CursorIcon::Default,
+            Target::Preview(..) | Target::Badge(_) | Target::Done | Target::Category(_) | Target::SetResult(_) | Target::SetSlot(_) => Cursor::Pointer,
+            Target::Search => Cursor::Text,
+            _ => Cursor::Default,
         };
         self.set_cursor(icon);
     }
@@ -1287,7 +1309,7 @@ impl App {
             return;
         }
         if let Some(d) = self.drag.take() {
-            self.set_cursor(CursorIcon::Default);
+            self.set_cursor(Cursor::Default);
             match d.id {
                 Some(id) => {
                     let (nx, ny) = self.snap(Some(id), d.size, d.x, d.y);

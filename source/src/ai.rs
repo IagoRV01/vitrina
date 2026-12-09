@@ -1,0 +1,760 @@
+//! Rate limits of the user's AI subscriptions, read-only:
+//!
+//! * Claude: the Claude Code login (~/.claude/.credentials.json) → api.anthropic.com/api/oauth/usage,
+//!   or, on Windows, the samples the Claude desktop app keeps in plan-usage-history.json.
+//! * Codex: the Codex login (~/.codex/auth.json) → chatgpt.com/backend-api/wham/usage, or the
+//!   `rate_limits` Codex writes into its session logs.
+//! * Antigravity: the local language server announced in ~/.gemini/antigravity/daemon/hub_*.json
+//!   (RetrieveUserQuotaSummary, then GetUserStatus).
+//!
+//! Tokens are only read and sent to the service that issued them; nothing is ever written back
+//! to another app's files. The last good reading of each app is cached in the cache folder.
+use crate::data::Msg;
+use crate::plat::Tx;
+use crate::util::log;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::path::{Path, PathBuf};
+use std::sync::mpsc;
+use std::time::{Duration, Instant};
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+pub struct AiWin {
+    /// fraction of the window used, 0..1
+    pub used: f32,
+    /// unix seconds of the next reset
+    pub resets: Option<i64>,
+    /// the reset time was estimated (no exact value from the source)
+    #[serde(default)]
+    pub approx: bool,
+}
+
+impl AiWin {
+    /// Remaining fraction at `now`: a window whose reset has passed is full again.
+    pub fn left(&self, now: i64) -> f32 {
+        match self.resets {
+            Some(t) if t <= now => 1.0,
+            _ => (1.0 - self.used).clamp(0.0, 1.0),
+        }
+    }
+    pub fn reset_in(&self, now: i64) -> Option<i64> {
+        self.resets.filter(|t| *t > now).map(|t| t - now)
+    }
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+pub struct AiApp {
+    pub id: String,
+    pub name: String,
+    #[serde(default)]
+    pub plan: String,
+    pub five: Option<AiWin>,
+    pub week: Option<AiWin>,
+    /// unix seconds the numbers were measured
+    pub updated: i64,
+    /// the app (or its login) exists on this computer
+    pub found: bool,
+    /// short status line when something is off ("Abre Claude Code…")
+    #[serde(default)]
+    pub note: String,
+}
+
+pub const APPS: [(&str, &str); 3] = [("claude", "Claude"), ("codex", "Codex"), ("antigravity", "Antigravity")];
+
+fn now() -> i64 {
+    chrono::Utc::now().timestamp()
+}
+
+fn agent(timeout: u64) -> ureq::Agent {
+    ureq::AgentBuilder::new()
+        .timeout(Duration::from_secs(timeout))
+        .user_agent(concat!("vitrina/", env!("CARGO_PKG_VERSION")))
+        .build()
+}
+
+fn cache_path() -> PathBuf {
+    crate::util::cache_dir().join("ia.json")
+}
+
+fn load_cache() -> Vec<AiApp> {
+    std::fs::read_to_string(cache_path()).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default()
+}
+
+fn save_cache(v: &[AiApp]) {
+    let _ = std::fs::create_dir_all(crate::util::cache_dir());
+    if let Ok(s) = serde_json::to_string_pretty(v) {
+        let _ = std::fs::write(cache_path(), s);
+    }
+}
+
+fn read_json(p: &Path) -> Option<Value> {
+    serde_json::from_str(&std::fs::read_to_string(p).ok()?).ok()
+}
+
+/// ISO-8601 or unix seconds/milliseconds → unix seconds.
+fn parse_time(v: &Value) -> Option<i64> {
+    if let Some(s) = v.as_str() {
+        if let Ok(t) = chrono::DateTime::parse_from_rfc3339(s) {
+            return Some(t.timestamp());
+        }
+        return s.parse::<f64>().ok().map(|n| if n > 1e12 { (n / 1000.0) as i64 } else { n as i64 });
+    }
+    v.as_f64().map(|n| if n > 1e12 { (n / 1000.0) as i64 } else { n as i64 })
+}
+
+/// Percent (0–100) or fraction → fraction.
+fn pct(v: &Value) -> Option<f32> {
+    v.as_f64().map(|x| (x as f32 / 100.0).clamp(0.0, 1.0))
+}
+
+pub fn ai_loop(tx: Tx, rx: mpsc::Receiver<()>) {
+    let mut apps: Vec<AiApp> = load_cache();
+    for (id, name) in APPS {
+        if !apps.iter().any(|a| a.id == id) {
+            apps.push(AiApp { id: id.into(), name: name.into(), ..Default::default() });
+        }
+    }
+    apps.retain(|a| APPS.iter().any(|(id, _)| *id == a.id));
+    apps.sort_by_key(|a| APPS.iter().position(|(id, _)| *id == a.id));
+    let _ = tx.send(Msg::Ai(apps.clone()));
+    // remote APIs are asked at most every 3 minutes, local sources every minute
+    let mut last_remote: [Option<Instant>; 3] = [None; 3];
+    let mut force = true;
+    loop {
+        for (i, a) in apps.iter_mut().enumerate() {
+            let remote_due = force || last_remote[i].map(|t| t.elapsed() > Duration::from_secs(180)).unwrap_or(true);
+            let fresh = match a.id.as_str() {
+                "claude" => claude(remote_due, &mut last_remote[i]),
+                "codex" => codex(remote_due, &mut last_remote[i]),
+                _ => antigravity(),
+            };
+            merge(a, fresh);
+        }
+        save_cache(&apps);
+        if tx.send(Msg::Ai(apps.clone())).is_err() {
+            return;
+        }
+        force = false;
+        match rx.recv_timeout(Duration::from_secs(60)) {
+            Ok(()) => {
+                force = true;
+                while rx.try_recv().is_ok() {}
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+            Err(_) => return,
+        }
+    }
+}
+
+/// What one probe found.
+enum Probe {
+    /// app not installed / never signed in here
+    Missing,
+    /// installed, but no new numbers this time (keep the cached ones), with a reason
+    Stale(String),
+    Fresh(AiApp),
+}
+
+fn merge(a: &mut AiApp, p: Probe) {
+    match p {
+        Probe::Missing => {
+            if a.updated == 0 {
+                a.found = false;
+            }
+            a.note = if a.updated == 0 { String::new() } else { "Sin datos nuevos".into() };
+        }
+        Probe::Stale(why) => {
+            a.found = true;
+            a.note = why;
+        }
+        Probe::Fresh(n) => {
+            // never go back in time (e.g. an older local log after a fresh API answer)
+            if n.updated + 30 >= a.updated || a.updated == 0 {
+                let (id, name) = (a.id.clone(), a.name.clone());
+                *a = n;
+                a.id = id;
+                a.name = name;
+                a.found = true;
+            } else {
+                a.found = true;
+                a.note.clear();
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------- Claude
+fn claude_home() -> PathBuf {
+    std::env::var_os("CLAUDE_CONFIG_DIR").map(PathBuf::from).unwrap_or_else(|| crate::util::home().join(".claude"))
+}
+
+fn claude(remote_due: bool, last: &mut Option<Instant>) -> Probe {
+    let creds = read_json(&claude_home().join(".credentials.json"));
+    let desktop = claude_desktop();
+    let mut why = String::new();
+    if let Some(c) = creds.as_ref().map(|c| &c["claudeAiOauth"]).filter(|c| c.is_object()) {
+        let token = c["accessToken"].as_str().unwrap_or("");
+        let exp = c["expiresAt"].as_i64().unwrap_or(0) / 1000;
+        let plan = c["subscriptionType"].as_str().unwrap_or("").to_string();
+        if token.is_empty() || exp < now() + 30 {
+            why = "Abre Claude Code para renovar la sesión".into();
+        } else if remote_due {
+            *last = Some(Instant::now());
+            match claude_api(token) {
+                Ok(mut a) => {
+                    a.plan = plan_name(&plan);
+                    return Probe::Fresh(a);
+                }
+                Err(e) => {
+                    log(&format!("Claude: {e}"));
+                    why = if e.contains("401") { "Abre Claude Code para renovar la sesión".into() } else { "Sin conexión con Claude".into() };
+                }
+            }
+        } else {
+            return Probe::Stale(String::new());
+        }
+    }
+    match desktop {
+        Some(a) => Probe::Fresh(a),
+        None if creds.is_some() => Probe::Stale(why),
+        None => Probe::Missing,
+    }
+}
+
+fn plan_name(s: &str) -> String {
+    match s.to_lowercase().as_str() {
+        "" => String::new(),
+        "pro" => "Pro".into(),
+        "max" => "Max".into(),
+        "team" => "Team".into(),
+        "enterprise" => "Enterprise".into(),
+        "plus" => "Plus".into(),
+        "free" => "Free".into(),
+        o => crate::util::cap(o),
+    }
+}
+
+fn claude_api(token: &str) -> Result<AiApp, String> {
+    let r = agent(15)
+        .get("https://api.anthropic.com/api/oauth/usage")
+        .set("Authorization", &format!("Bearer {token}"))
+        .set("anthropic-beta", "oauth-2025-04-20")
+        .set("Accept", "application/json")
+        .call();
+    let v: Value = match r {
+        Ok(r) => r.into_json().map_err(|e| e.to_string())?,
+        Err(ureq::Error::Status(c, _)) => return Err(format!("HTTP {c}")),
+        Err(e) => return Err(e.to_string()),
+    };
+    let win = |k: &str| -> Option<AiWin> {
+        let w = &v[k];
+        let used = pct(&w["utilization"])?;
+        Some(AiWin { used, resets: parse_time(&w["resets_at"]), approx: false })
+    };
+    Ok(AiApp {
+        five: win("five_hour"),
+        week: win("seven_day").or_else(|| win("seven_day_oauth_apps")),
+        updated: now(),
+        ..Default::default()
+    })
+}
+
+/// Windows: the Claude desktop app samples the plan usage (`fh` = 5 h, `sd` = 7 days, in %)
+/// into %LOCALAPPDATA%\Claude-Data\<install>\plan-usage-history.json.
+fn claude_desktop() -> Option<AiApp> {
+    let base = PathBuf::from(std::env::var_os("LOCALAPPDATA")?).join("Claude-Data");
+    let mut best: Option<(i64, Vec<(i64, f32, f32)>)> = None;
+    for e in std::fs::read_dir(base).ok()?.flatten() {
+        let Some(v) = read_json(&e.path().join("plan-usage-history.json")) else { continue };
+        let samples: Vec<(i64, f32, f32)> = v["samples"]
+            .as_array()
+            .map(|a| {
+                a.iter()
+                    .filter_map(|s| {
+                        Some((s["t"].as_i64()? / 1000, s["u"]["fh"].as_f64()? as f32 / 100.0, s["u"]["sd"].as_f64()? as f32 / 100.0))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        let Some(last) = samples.last().map(|s| s.0) else { continue };
+        if best.as_ref().map(|b| last > b.0).unwrap_or(true) {
+            best = Some((last, samples));
+        }
+    }
+    let (t, samples) = best?;
+    let &(_, fh, sd) = samples.last()?;
+    Some(AiApp {
+        five: Some(estimate(&samples, |s| s.1, fh, 5 * 3600)),
+        week: Some(estimate(&samples, |s| s.2, sd, 7 * 86400)),
+        updated: t,
+        ..Default::default()
+    })
+}
+
+/// The desktop samples carry no reset time. The current window began at or before the first
+/// sample of the current run of non-decreasing, non-zero values, so it resets at most `len`
+/// after that sample (an upper bound, marked approximate). With no usage there is no reset.
+fn estimate(samples: &[(i64, f32, f32)], f: impl Fn(&(i64, f32, f32)) -> f32, used: f32, len: i64) -> AiWin {
+    let last_t = samples.last().map(|s| s.0).unwrap_or(0);
+    if used <= 0.0 {
+        return AiWin { used: 0.0, resets: None, approx: true };
+    }
+    let mut start = last_t;
+    let mut prev = used;
+    for s in samples.iter().rev() {
+        let v = f(s);
+        if v <= 0.0 || v > prev + 1e-4 || last_t - s.0 > len {
+            break;
+        }
+        start = s.0;
+        prev = v;
+    }
+    AiWin { used, resets: Some(start + len), approx: true }
+}
+
+// ---------------------------------------------------------------- Codex
+fn codex_home() -> PathBuf {
+    std::env::var_os("CODEX_HOME").map(PathBuf::from).unwrap_or_else(|| crate::util::home().join(".codex"))
+}
+
+fn codex(remote_due: bool, last: &mut Option<Instant>) -> Probe {
+    let home = codex_home();
+    let auth = read_json(&home.join("auth.json"));
+    let local = codex_sessions(&home);
+    let mut why = String::new();
+    if let Some(a) = &auth {
+        let token = a["tokens"]["access_token"].as_str().unwrap_or("");
+        let account = a["tokens"]["account_id"].as_str().unwrap_or("");
+        if !token.is_empty() && remote_due {
+            *last = Some(Instant::now());
+            match codex_api(token, account) {
+                Ok(a) => return Probe::Fresh(a),
+                Err(e) => {
+                    log(&format!("Codex: {e}"));
+                    why = if e.contains("401") { "Abre Codex para renovar la sesión".into() } else { "Sin conexión con ChatGPT".into() };
+                }
+            }
+        } else if !token.is_empty() {
+            return match local {
+                Some(l) => Probe::Fresh(l),
+                None => Probe::Stale(String::new()),
+            };
+        }
+    }
+    match local {
+        Some(l) => Probe::Fresh(l),
+        None if auth.is_some() || home.is_dir() => Probe::Stale(why),
+        None => Probe::Missing,
+    }
+}
+
+fn codex_api(token: &str, account: &str) -> Result<AiApp, String> {
+    let mut req = agent(15)
+        .get("https://chatgpt.com/backend-api/wham/usage")
+        .set("Authorization", &format!("Bearer {token}"))
+        .set("Accept", "application/json");
+    if !account.is_empty() {
+        req = req.set("chatgpt-account-id", account);
+    }
+    let v: Value = match req.call() {
+        Ok(r) => r.into_json().map_err(|e| e.to_string())?,
+        Err(ureq::Error::Status(c, _)) => return Err(format!("HTTP {c}")),
+        Err(e) => return Err(e.to_string()),
+    };
+    let rl = &v["rate_limit"];
+    let t = now();
+    let win = |w: &Value| -> Option<AiWin> {
+        let used = pct(&w["used_percent"])?;
+        let resets = parse_time(&w["reset_at"]).or_else(|| w["reset_after_seconds"].as_i64().map(|s| t + s));
+        Some(AiWin { used, resets, approx: false })
+    };
+    let (five, week) = split_windows(
+        [(&rl["primary_window"], "limit_window_seconds"), (&rl["secondary_window"], "limit_window_seconds")],
+        win,
+        60,
+    );
+    if five.is_none() && week.is_none() {
+        return Err("respuesta sin límites".into());
+    }
+    Ok(AiApp { plan: plan_name(v["plan_type"].as_str().unwrap_or("")), five, week, updated: t, ..Default::default() })
+}
+
+/// Sorts two windows into (≈5 hours, ≈weekly) by their length field, falling back to their order.
+fn split_windows(
+    ws: [(&Value, &str); 2],
+    win: impl Fn(&Value) -> Option<AiWin>,
+    secs_per_unit: i64,
+) -> (Option<AiWin>, Option<AiWin>) {
+    let mut five = None;
+    let mut week = None;
+    for (i, (w, len_key)) in ws.iter().enumerate() {
+        let Some(x) = win(w) else { continue };
+        let len = w[*len_key].as_i64().map(|l| l * secs_per_unit / 60);
+        match len {
+            Some(l) if l >= 24 * 3600 => week = Some(x),
+            Some(_) => five = Some(x),
+            None if i == 0 => five = Some(x),
+            None => week = Some(x),
+        }
+    }
+    (five, week)
+}
+
+/// Newest `rate_limits` event in the Codex session logs (sessions/YYYY/MM/DD/rollout-*.jsonl).
+fn codex_sessions(home: &Path) -> Option<AiApp> {
+    let mut files: Vec<(std::time::SystemTime, PathBuf)> = Vec::new();
+    // walk the newest day folders only
+    let mut dirs = vec![home.join("sessions")];
+    for _ in 0..3 {
+        let mut next = Vec::new();
+        for d in &dirs {
+            let mut subs: Vec<PathBuf> = std::fs::read_dir(d).ok()?.flatten().map(|e| e.path()).filter(|p| p.is_dir()).collect();
+            subs.sort();
+            next.extend(subs.into_iter().rev().take(2));
+        }
+        dirs = next;
+    }
+    for d in dirs {
+        for e in std::fs::read_dir(d).into_iter().flatten().flatten() {
+            if let Ok(m) = e.metadata().and_then(|m| m.modified()) {
+                files.push((m, e.path()));
+            }
+        }
+    }
+    files.sort();
+    for (mtime, f) in files.iter().rev().take(4) {
+        let Ok(s) = std::fs::read_to_string(f) else { continue };
+        let Some(line) = s.lines().rev().find(|l| l.contains("\"rate_limits\"")) else { continue };
+        let Ok(v) = serde_json::from_str::<Value>(line) else { continue };
+        let rl = find_key(&v, "rate_limits")?;
+        let ts = v["timestamp"]
+            .as_str()
+            .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
+            .map(|t| t.timestamp())
+            .unwrap_or_else(|| mtime.duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0));
+        let win = |w: &Value| -> Option<AiWin> {
+            let used = pct(&w["used_percent"])?;
+            let resets = parse_time(&w["resets_at"]).or_else(|| w["resets_in_seconds"].as_i64().map(|s| ts + s));
+            Some(AiWin { used, resets, approx: false })
+        };
+        let (five, week) = split_windows([(&rl["primary"], "window_minutes"), (&rl["secondary"], "window_minutes")], win, 3600);
+        if five.is_none() && week.is_none() {
+            continue;
+        }
+        return Some(AiApp { plan: plan_name(rl["plan_type"].as_str().unwrap_or("")), five, week, updated: ts, ..Default::default() });
+    }
+    None
+}
+
+fn find_key<'a>(v: &'a Value, k: &str) -> Option<&'a Value> {
+    match v {
+        Value::Object(m) => {
+            if let Some(x) = m.get(k).filter(|x| x.is_object()) {
+                return Some(x);
+            }
+            m.values().find_map(|x| find_key(x, k))
+        }
+        Value::Array(a) => a.iter().find_map(|x| find_key(x, k)),
+        _ => None,
+    }
+}
+
+// ---------------------------------------------------------------- Antigravity
+fn antigravity() -> Probe {
+    let gem = crate::util::home().join(".gemini");
+    let daemon = gem.join("antigravity").join("daemon");
+    let installed = gem.join("antigravity").is_dir() || gem.join("antigravity-cli").is_dir();
+    let mut hubs: Vec<(std::time::SystemTime, Value)> = std::fs::read_dir(&daemon)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|e| e.file_name().to_string_lossy().starts_with("hub_"))
+        .filter_map(|e| Some((e.metadata().ok()?.modified().ok()?, read_json(&e.path())?)))
+        .collect();
+    hubs.sort_by(|a, b| b.0.cmp(&a.0));
+    for (_, h) in hubs.iter().filter(|(_, h)| h["pid"].as_u64().map(|p| pid_alive(p as u32)).unwrap_or(true)).take(3) {
+        let token = h["csrfToken"].as_str().unwrap_or("");
+        let http = h["httpPort"].as_u64().map(|p| format!("http://127.0.0.1:{p}"));
+        let https = h["httpsPort"].as_u64().map(|p| format!("https://127.0.0.1:{p}"));
+        for base in [http, https].into_iter().flatten() {
+            match ag_query(&base, token) {
+                Ok(Some(a)) => return Probe::Fresh(a),
+                Ok(None) => {}
+                Err(e) => {
+                    if !e.contains("onnection refused") && !e.contains("denegó") && !e.contains("10061") {
+                        log(&format!("Antigravity {base}: {e}"));
+                    }
+                }
+            }
+        }
+    }
+    if installed {
+        Probe::Stale("Abre Antigravity para actualizar".into())
+    } else {
+        Probe::Missing
+    }
+}
+
+fn pid_alive(pid: u32) -> bool {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::Foundation::{CloseHandle, STILL_ACTIVE};
+        use windows_sys::Win32::System::Threading::{GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
+        unsafe {
+            let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+            if h.is_null() {
+                return false;
+            }
+            let mut code = 0u32;
+            let ok = GetExitCodeProcess(h, &mut code) != 0 && code == STILL_ACTIVE as u32;
+            CloseHandle(h);
+            ok
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        std::path::Path::new(&format!("/proc/{pid}")).exists()
+    }
+}
+
+fn ag_agent(https: bool) -> ureq::Agent {
+    let b = ureq::AgentBuilder::new().timeout(Duration::from_secs(6)).timeout_connect(Duration::from_millis(700));
+    if !https {
+        return b.build();
+    }
+    // the language server uses a self-signed certificate on 127.0.0.1
+    #[allow(deprecated)]
+    let provider = std::sync::Arc::new(rustls::crypto::ring::default_provider());
+    match rustls::ClientConfig::builder_with_provider(provider.clone()).with_safe_default_protocol_versions() {
+        Ok(cb) => {
+            let cfg = cb.dangerous().with_custom_certificate_verifier(std::sync::Arc::new(LocalCert(provider))).with_no_client_auth();
+            b.tls_config(std::sync::Arc::new(cfg)).build()
+        }
+        Err(_) => b.build(),
+    }
+}
+
+fn ag_post(agent: &ureq::Agent, base: &str, method: &str, token: &str) -> Result<Option<Value>, String> {
+    let body = serde_json::json!({
+        "metadata": { "ideName": "antigravity", "extensionName": "antigravity", "locale": "en", "ideVersion": "unknown" }
+    });
+    let r = agent
+        .post(&format!("{base}/exa.language_server_pb.LanguageServerService/{method}"))
+        .set("Content-Type", "application/json")
+        .set("Connect-Protocol-Version", "1")
+        .set("X-Codeium-Csrf-Token", token)
+        .send_json(body);
+    match r {
+        Ok(r) => Ok(Some(r.into_json().map_err(|e| e.to_string())?)),
+        Err(ureq::Error::Status(404, _)) | Err(ureq::Error::Status(501, _)) => Ok(None),
+        Err(ureq::Error::Status(c, _)) => Err(format!("HTTP {c}")),
+        Err(e) => Err(e.to_string()),
+    }
+}
+
+fn ag_query(base: &str, token: &str) -> Result<Option<AiApp>, String> {
+    let agent = ag_agent(base.starts_with("https"));
+    let t = now();
+    if let Some(v) = ag_post(&agent, base, "RetrieveUserQuotaSummary", token)? {
+        let (five, week) = ag_buckets(&v);
+        if five.is_some() || week.is_some() {
+            return Ok(Some(AiApp { five, week, updated: t, ..Default::default() }));
+        }
+    }
+    if let Some(v) = ag_post(&agent, base, "GetUserStatus", token)? {
+        let plan = find_str(&v, "planName").unwrap_or_default();
+        let (five, week) = ag_buckets(&v);
+        if five.is_some() || week.is_some() {
+            return Ok(Some(AiApp { plan, five, week, updated: t, ..Default::default() }));
+        }
+    }
+    Ok(None)
+}
+
+fn find_str(v: &Value, k: &str) -> Option<String> {
+    match v {
+        Value::Object(m) => {
+            if let Some(s) = m.get(k).and_then(|x| x.as_str()) {
+                return Some(s.to_string());
+            }
+            m.values().find_map(|x| find_str(x, k))
+        }
+        Value::Array(a) => a.iter().find_map(|x| find_str(x, k)),
+        _ => None,
+    }
+}
+
+/// Collects every quota bucket (anything with a `remainingFraction`) and keeps the most
+/// constrained one per cadence. Buckets without an explicit weekly marker count as the
+/// 5-hour (session) window, which is what the IDE's per-model quotas are.
+fn ag_buckets(v: &Value) -> (Option<AiWin>, Option<AiWin>) {
+    let mut five: Option<AiWin> = None;
+    let mut week: Option<AiWin> = None;
+    fn walk(v: &Value, ctx: &str, out: &mut Vec<(String, f32, Option<i64>)>) {
+        match v {
+            Value::Object(m) => {
+                let mut label = ctx.to_string();
+                for k in ["bucketId", "displayName", "window", "description", "label", "modelName", "model"] {
+                    if let Some(s) = m.get(k).and_then(|x| x.as_str()) {
+                        label.push(' ');
+                        label.push_str(s);
+                    }
+                }
+                let frac = m
+                    .get("remainingFraction")
+                    .and_then(|x| x.as_f64())
+                    .or_else(|| m.get("remaining").and_then(|r| r.get("remainingFraction")).and_then(|x| x.as_f64()))
+                    .or_else(|| m.get("quotaInfo").and_then(|r| r.get("remainingFraction")).and_then(|x| x.as_f64()));
+                let reset = m
+                    .get("resetTime")
+                    .or_else(|| m.get("remaining").and_then(|r| r.get("resetTime")))
+                    .or_else(|| m.get("quotaInfo").and_then(|r| r.get("resetTime")))
+                    .and_then(parse_time);
+                if let Some(f) = frac {
+                    out.push((label.to_lowercase(), f as f32, reset));
+                    return;
+                }
+                for x in m.values() {
+                    walk(x, &label, out);
+                }
+            }
+            Value::Array(a) => {
+                for x in a {
+                    walk(x, ctx, out);
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut all = Vec::new();
+    walk(v, "", &mut all);
+    for (label, frac, reset) in all {
+        if ["image", "lite", "autocomplete", "tab "].iter().any(|k| label.contains(k)) {
+            continue;
+        }
+        let w = AiWin { used: (1.0 - frac).clamp(0.0, 1.0), resets: reset, approx: false };
+        let weekly = ["week", "7d", "7-day", "seven"].iter().any(|k| label.contains(k));
+        let slot = if weekly { &mut week } else { &mut five };
+        if slot.as_ref().map(|s| w.used > s.used).unwrap_or(true) {
+            *slot = Some(w);
+        }
+    }
+    (five, week)
+}
+
+/// Accepts the language server's self-signed certificate (only used for 127.0.0.1).
+#[derive(Debug)]
+struct LocalCert(std::sync::Arc<rustls::crypto::CryptoProvider>);
+
+impl rustls::client::danger::ServerCertVerifier for LocalCert {
+    fn verify_server_cert(
+        &self,
+        _: &rustls::pki_types::CertificateDer<'_>,
+        _: &[rustls::pki_types::CertificateDer<'_>],
+        _: &rustls::pki_types::ServerName<'_>,
+        _: &[u8],
+        _: rustls::pki_types::UnixTime,
+    ) -> Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
+        Ok(rustls::client::danger::ServerCertVerified::assertion())
+    }
+    fn verify_tls12_signature(
+        &self,
+        m: &[u8],
+        c: &rustls::pki_types::CertificateDer<'_>,
+        d: &rustls::DigitallySignedStruct,
+    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        rustls::crypto::verify_tls12_signature(m, c, d, &self.0.signature_verification_algorithms)
+    }
+    fn verify_tls13_signature(
+        &self,
+        m: &[u8],
+        c: &rustls::pki_types::CertificateDer<'_>,
+        d: &rustls::DigitallySignedStruct,
+    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        rustls::crypto::verify_tls13_signature(m, c, d, &self.0.signature_verification_algorithms)
+    }
+    fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
+        self.0.signature_verification_algorithms.supported_schemes()
+    }
+}
+
+/// Human "time until": "2 h 14 min", "3 d 5 h", "12 min".
+pub fn fmt_in(secs: i64) -> String {
+    let m = (secs + 59) / 60;
+    if m < 60 {
+        format!("{m} min")
+    } else if m < 24 * 60 {
+        let (h, mm) = (m / 60, m % 60);
+        if mm == 0 || h >= 10 {
+            format!("{h} h")
+        } else {
+            format!("{h} h {mm} min")
+        }
+    } else {
+        let (d, h) = (m / 1440, (m % 1440) / 60);
+        if h == 0 {
+            format!("{d} d")
+        } else {
+            format!("{d} d {h} h")
+        }
+    }
+}
+
+/// "hace 3 min" style age of a reading.
+pub fn fmt_age(secs: i64) -> String {
+    if secs < 90 {
+        "ahora".into()
+    } else {
+        format!("hace {}", fmt_in(secs))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ag_summary_buckets() {
+        let v = serde_json::json!({"response": {"groups": [
+            {"displayName": "Gemini Models", "buckets": [
+                {"bucketId": "gemini-5h", "window": "5h", "remaining": {"remainingFraction": 0.8}, "resetTime": "2030-01-01T00:00:00Z"},
+                {"bucketId": "gemini-weekly", "window": "weekly", "remaining": {"remainingFraction": 0.6}}
+            ]},
+            {"displayName": "Claude and GPT models", "buckets": [
+                {"bucketId": "claude-gpt-5h", "remaining": {"remainingFraction": 0.3}},
+                {"bucketId": "claude-gpt-weekly", "remaining": {"remainingFraction": 0.9}}
+            ]}
+        ]}});
+        let (f, w) = ag_buckets(&v);
+        assert!((f.unwrap().used - 0.7).abs() < 1e-4);
+        assert!((w.unwrap().used - 0.4).abs() < 1e-4);
+    }
+
+    #[test]
+    fn ag_status_models() {
+        let v = serde_json::json!({"userStatus": {"cascadeModelConfigData": {"clientModelConfigs": [
+            {"label": "Gemini 3 Pro", "quotaInfo": {"remainingFraction": 0.5, "resetTime": "2030-01-01T00:00:00Z"}},
+            {"label": "Claude Sonnet", "quotaInfo": {"remainingFraction": 0.25, "resetTime": "2030-01-01T01:00:00Z"}}
+        ]}}});
+        let (f, w) = ag_buckets(&v);
+        assert!((f.unwrap().used - 0.75).abs() < 1e-4);
+        assert!(w.is_none());
+    }
+
+    #[test]
+    fn codex_log_line() {
+        let v: Value = serde_json::from_str(r#"{"timestamp":"2026-07-23T22:30:00Z","payload":{"rate_limits":{"primary":{"used_percent":10.0,"window_minutes":300,"resets_at":1796853727},"secondary":{"used_percent":23.0,"window_minutes":10080,"resets_at":1796908273},"plan_type":"plus"}}}"#).unwrap();
+        let rl = find_key(&v, "rate_limits").unwrap();
+        let win = |w: &Value| Some(AiWin { used: pct(&w["used_percent"])?, resets: parse_time(&w["resets_at"]), approx: false });
+        let (f, w) = split_windows([(&rl["primary"], "window_minutes"), (&rl["secondary"], "window_minutes")], win, 3600);
+        assert!((f.unwrap().used - 0.10).abs() < 1e-4);
+        assert_eq!(w.unwrap().resets, Some(1796908273));
+    }
+
+    #[test]
+    fn desktop_estimate() {
+        let s = vec![(0, 0.0, 0.1), (3600, 0.1, 0.12), (7200, 0.2, 0.13)];
+        let w = estimate(&s, |x| x.1, 0.2, 5 * 3600);
+        assert_eq!(w.resets, Some(3600 + 5 * 3600));
+    }
+}
