@@ -1,0 +1,8 @@
+/tools/
+/target/
+/debug/
+/frames/
+/assets/
+/source/target/
+*.tmp
+*.log
