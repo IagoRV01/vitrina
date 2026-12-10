@@ -31,8 +31,10 @@ con Windows 11 (4K al 150 %, dos RTX 5060 Ti, tema oscuro).
     entrada = widgets) y **over** (Overlay, solo en menú/galería/ajustes). Desenfoque `org_kde_kwin_blur`
     (hay que recrear el objeto para que KWin relea la región). Callbacks de frame: tapado no pinta.
   - `plat/win.rs`: dos ventanas *layered* (WS_EX_LAYERED|TOOLWINDOW) del área de trabajo del monitor
-    principal. desk: siempre al fondo (WM_WINDOWPOSCHANGING fuerza HWND_BOTTOM), nunca se activa
-    (MA_NOACTIVATE). over: TOPMOST, toma el teclado. Se pinta fuera de pantalla con wgpu, se lee el
+    principal. desk: justo encima de la ventana del escritorio de Explorer (la que contiene
+    SHELLDLL_DefView: Progman o un WorkerW) y debajo de las apps; WM_WINDOWPOSCHANGING y `plat_tick` (cada
+    segundo) la recolocan ahí. ¡No usar HWND_BOTTOM: queda debajo de Progman y se ve solo tras pulsar
+    Windows! Nunca se activa (MA_NOACTIVATE). over: TOPMOST, toma el teclado. Se pinta fuera de pantalla con wgpu, se lee el
     fotograma (BGRA premultiplicado) y se entrega con `UpdateLayeredWindow`; los píxeles con alfa 0 dejan
     pasar los clics, por eso el overlay pinta un «suelo» casi invisible. El wndproc **no toca `App`**:
     encola eventos que el bucle aplica (evita reentradas). Vidrio: no hay desenfoque del compositor, así
@@ -58,8 +60,13 @@ con Windows 11 (4K al 150 %, dos RTX 5060 Ti, tema oscuro).
     Antigravity abierto; HTTPS con certificado propio (verificador local). Formato sin probar en vivo
     (el usuario no lo tenía abierto): `ag_buckets` busca cualquier `remainingFraction` y clasifica por
     texto (week/7d → semanal). Tests en `ai.rs`.
-  - Caché de la última lectura en `<cache>/ia.json`. APIs remotas cada 3 min, locales cada minuto;
-    clic en el widget = actualizar ya.
+  - Caché de la última lectura en `<cache>/ia.json` (y la última respuesta de Antigravity sin datos
+    personales en `<cache>/antigravity-*.json`). Cada app se relee al arrancar, cada 5 min y, como mucho
+    una vez por minuto, cuando cambian sus ficheros (`signature()`); clic en el widget = actualizar ya.
+  - Claude en Windows sin Claude Code con sesión: el historial de la app de escritorio solo se escribe
+    cuando esa app consulta el uso (a veces horas). El token cifrado de la app de escritorio NO se usa
+    (descifrarlo fue bloqueado como acceso no autorizado). `claude auth status` con la sesión caducada
+    borra los tokens muertos: no ejecutarlo en máquinas del usuario.
 - `data.rs` hilos y tipos comunes: tiempo (Open-Meteo), fotos, carátulas, ficheros de texto.
   `sys_linux.rs` (/proc, hwmon, fdinfo DRM, power_supply, MPRIS) y `sys_win.rs` (GetSystemTimes,
   GlobalMemoryStatusEx, NVML cargada en tiempo de ejecución, GetSystemPowerStatus, sesiones multimedia

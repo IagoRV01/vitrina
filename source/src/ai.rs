@@ -117,25 +117,43 @@ pub fn ai_loop(tx: Tx, rx: mpsc::Receiver<()>) {
     apps.retain(|a| APPS.iter().any(|(id, _)| *id == a.id));
     apps.sort_by_key(|a| APPS.iter().position(|(id, _)| *id == a.id));
     let _ = tx.send(Msg::Ai(apps.clone()));
-    // remote APIs are asked at most every 3 minutes, local sources every minute
-    let mut last_remote: [Option<Instant>; 3] = [None; 3];
+    // every app is re-read every 5 minutes, right away at start-up, on a manual refresh, and
+    // (at most once a minute) when its files change: the app was opened, used or signed in
+    const EVERY: Duration = Duration::from_secs(300);
+    const MIN_GAP: Duration = Duration::from_secs(60);
+    let mut last: [Option<Instant>; 3] = [None; 3];
+    let mut sigs: [u64; 3] = [0; 3];
     let mut force = true;
     loop {
+        let mut changed = force;
         for (i, a) in apps.iter_mut().enumerate() {
-            let remote_due = force || last_remote[i].map(|t| t.elapsed() > Duration::from_secs(180)).unwrap_or(true);
+            let sig = signature(&a.id);
+            let age = last[i].map(|t| t.elapsed());
+            let due = force
+                || age.map(|e| e >= EVERY).unwrap_or(true)
+                || (sig != sigs[i] && age.map(|e| e >= MIN_GAP).unwrap_or(true));
+            if !due {
+                continue;
+            }
+            sigs[i] = sig;
+            last[i] = Some(Instant::now());
+            let mut stamp = None;
             let fresh = match a.id.as_str() {
-                "claude" => claude(remote_due, &mut last_remote[i]),
-                "codex" => codex(remote_due, &mut last_remote[i]),
+                "claude" => claude(true, &mut stamp),
+                "codex" => codex(true, &mut stamp),
                 _ => antigravity(),
             };
             merge(a, fresh);
+            changed = true;
         }
-        save_cache(&apps);
-        if tx.send(Msg::Ai(apps.clone())).is_err() {
-            return;
+        if changed {
+            save_cache(&apps);
+            if tx.send(Msg::Ai(apps.clone())).is_err() {
+                return;
+            }
         }
         force = false;
-        match rx.recv_timeout(Duration::from_secs(60)) {
+        match rx.recv_timeout(Duration::from_secs(15)) {
             Ok(()) => {
                 force = true;
                 while rx.try_recv().is_ok() {}
@@ -144,6 +162,60 @@ pub fn ai_loop(tx: Tx, rx: mpsc::Receiver<()>) {
             Err(_) => return,
         }
     }
+}
+
+/// Cheap fingerprint of the files an app touches when it is opened, used or signed in to.
+fn signature(id: &str) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    fn add_to(h: &mut std::collections::hash_map::DefaultHasher, p: &Path) {
+        use std::hash::Hash;
+        if let Ok(m) = std::fs::metadata(p).and_then(|m| m.modified()) {
+            p.hash(h);
+            m.hash(h);
+        }
+    }
+    let mut alive = Vec::new();
+    let mut add = |p: &Path| add_to(&mut h, p);
+    match id {
+        "claude" => {
+            add(&claude_home().join(".credentials.json"));
+            if let Some(base) = std::env::var_os("LOCALAPPDATA").map(|l| PathBuf::from(l).join("Claude-Data")) {
+                for e in std::fs::read_dir(base).into_iter().flatten().flatten() {
+                    add(&e.path().join("plan-usage-history.json"));
+                }
+            }
+        }
+        "codex" => {
+            let home = codex_home();
+            add(&home.join("auth.json"));
+            // newest day folder of the session logs
+            let mut d = home.join("sessions");
+            for _ in 0..3 {
+                let mut subs: Vec<PathBuf> = std::fs::read_dir(&d).into_iter().flatten().flatten().map(|e| e.path()).filter(|p| p.is_dir()).collect();
+                subs.sort();
+                match subs.pop() {
+                    Some(s) => d = s,
+                    None => break,
+                }
+            }
+            add(&d);
+            for e in std::fs::read_dir(&d).into_iter().flatten().flatten() {
+                add(&e.path());
+            }
+        }
+        _ => {
+            let daemon = crate::util::home().join(".gemini").join("antigravity").join("daemon");
+            for e in std::fs::read_dir(daemon).into_iter().flatten().flatten() {
+                add(&e.path());
+                if let Some(pid) = read_json(&e.path()).and_then(|v| v["pid"].as_u64()) {
+                    alive.push(pid_alive(pid as u32));
+                }
+            }
+        }
+    }
+    alive.hash(&mut h);
+    h.finish()
 }
 
 /// What one probe found.
@@ -545,10 +617,30 @@ fn ag_post(agent: &ureq::Agent, base: &str, method: &str, token: &str) -> Result
         .set("X-Codeium-Csrf-Token", token)
         .send_json(body);
     match r {
-        Ok(r) => Ok(Some(r.into_json().map_err(|e| e.to_string())?)),
+        Ok(r) => {
+            let v: Value = r.into_json().map_err(|e| e.to_string())?;
+            // keep the last answer (quota fields only matter) to check the parsing later
+            let _ = std::fs::create_dir_all(crate::util::cache_dir());
+            let _ = std::fs::write(crate::util::cache_dir().join(format!("antigravity-{method}.json")), strip_private(&v).to_string());
+            Ok(Some(v))
+        }
         Err(ureq::Error::Status(404, _)) | Err(ureq::Error::Status(501, _)) => Ok(None),
         Err(ureq::Error::Status(c, _)) => Err(format!("HTTP {c}")),
         Err(e) => Err(e.to_string()),
+    }
+}
+
+/// Drops anything that looks like an identity or a secret before a response is kept on disk.
+fn strip_private(v: &Value) -> Value {
+    match v {
+        Value::Object(m) => Value::Object(
+            m.iter()
+                .filter(|(k, _)| !["token", "email", "key", "secret", "name"].iter().any(|s| k.to_lowercase().contains(s)) || k.as_str() == "displayName")
+                .map(|(k, x)| (k.clone(), strip_private(x)))
+                .collect(),
+        ),
+        Value::Array(a) => Value::Array(a.iter().map(strip_private).collect()),
+        o => o.clone(),
     }
 }
 

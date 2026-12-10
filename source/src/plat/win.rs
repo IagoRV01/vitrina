@@ -120,6 +120,47 @@ thread_local! {
 }
 static DESK: AtomicIsize = AtomicIsize::new(0);
 static DESK_TOP: AtomicBool = AtomicBool::new(false);
+/// Explorer's top-level desktop window (the one holding the icons, SHELLDLL_DefView).
+static DESK_HOST: AtomicIsize = AtomicIsize::new(0);
+
+unsafe extern "system" fn find_host_cb(h: HWND, out: LPARAM) -> windows_sys::Win32::Foundation::BOOL {
+    let view = wide("SHELLDLL_DefView");
+    if !FindWindowExW(h, std::ptr::null_mut(), view.as_ptr(), std::ptr::null()).is_null() {
+        *(out as *mut isize) = h as isize;
+        return 0;
+    }
+    1
+}
+
+/// Finds the desktop window: Progman, or the WorkerW that holds the icons on some setups.
+fn desktop_host() -> HWND {
+    let cur = DESK_HOST.load(Ordering::Relaxed) as HWND;
+    if !cur.is_null() && unsafe { IsWindow(cur) } != 0 {
+        return cur;
+    }
+    let mut found: isize = 0;
+    unsafe { EnumWindows(Some(find_host_cb), &mut found as *mut isize as LPARAM) };
+    if found == 0 {
+        let pm = wide("Progman");
+        found = unsafe { FindWindowW(pm.as_ptr(), std::ptr::null()) } as isize;
+    }
+    DESK_HOST.store(found, Ordering::Relaxed);
+    found as HWND
+}
+
+/// Where the desktop window must go in the z-order: right above the desktop, so it shows over
+/// the wallpaper but under every application. None = it is already there.
+fn place_after(desk: HWND) -> Option<HWND> {
+    let host = desktop_host();
+    if host.is_null() {
+        return Some(HWND_BOTTOM);
+    }
+    let prev = unsafe { GetWindow(host, GW_HWNDPREV) };
+    if prev == desk {
+        return None;
+    }
+    Some(if prev.is_null() { HWND_TOP } else { prev })
+}
 static CURSOR: AtomicIsize = AtomicIsize::new(0);
 
 fn push(e: Ev) {
@@ -217,10 +258,13 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         }
         WM_MOUSEACTIVATE if is_desk => MA_NOACTIVATE as LRESULT,
         WM_WINDOWPOSCHANGING if is_desk && !DESK_TOP.load(Ordering::Relaxed) => {
-            // keep the widgets under every window, like a part of the wallpaper
+            // keep the widgets just above the desktop (wallpaper + icons) and under every app
             let wp = &mut *(lp as *mut WINDOWPOS);
             if wp.flags & SWP_NOZORDER == 0 {
-                wp.hwndInsertAfter = HWND_BOTTOM;
+                match place_after(hwnd) {
+                    Some(after) => wp.hwndInsertAfter = after,
+                    None => wp.flags |= SWP_NOZORDER,
+                }
             }
             0
         }
@@ -371,7 +415,9 @@ impl App {
         unsafe {
             ShowWindow(hwnd, SW_SHOWNOACTIVATE);
             if desk {
-                SetWindowPos(hwnd, HWND_BOTTOM, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+                if let Some(after) = place_after(hwnd) {
+                    SetWindowPos(hwnd, after, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+                }
             } else if !self.plat.offscreen {
                 SetForegroundWindow(hwnd);
             }
@@ -531,7 +577,23 @@ impl App {
         self.over_dirty = true;
     }
 
-    pub fn plat_tick(&mut self) {}
+    /// Explorer may restack the desktop (start-up, a full-screen game, "show desktop"): put the
+    /// widgets back right above it, and show the window again if something hid it.
+    pub fn plat_tick(&mut self) {
+        if DESK_TOP.load(Ordering::Relaxed) {
+            return;
+        }
+        let Some(d) = &self.desk else { return };
+        unsafe {
+            if IsWindowVisible(d.hwnd) == 0 {
+                ShowWindow(d.hwnd, SW_SHOWNOACTIVATE);
+                self.desk_dirty = true;
+            }
+            if let Some(after) = place_after(d.hwnd) {
+                SetWindowPos(d.hwnd, after, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+            }
+        }
+    }
 
     /// Windows hit-tests layered windows by their alpha, so no input region is needed.
     pub fn update_regions(&mut self) {}
@@ -544,7 +606,9 @@ impl App {
                     SetWindowPos(d.hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
                 } else {
                     SetWindowPos(d.hwnd, HWND_NOTOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
-                    SetWindowPos(d.hwnd, HWND_BOTTOM, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+                    if let Some(after) = place_after(d.hwnd) {
+                        SetWindowPos(d.hwnd, after, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+                    }
                 }
             }
         }
