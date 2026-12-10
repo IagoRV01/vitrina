@@ -180,10 +180,8 @@ fn signature(id: &str) -> u64 {
     match id {
         "claude" => {
             add(&claude_home().join(".credentials.json"));
-            if let Some(base) = std::env::var_os("LOCALAPPDATA").map(|l| PathBuf::from(l).join("Claude-Data")) {
-                for e in std::fs::read_dir(base).into_iter().flatten().flatten() {
-                    add(&e.path().join("plan-usage-history.json"));
-                }
+            for f in claude_history_files() {
+                add(&f);
             }
         }
         "codex" => {
@@ -333,11 +331,61 @@ fn claude_api(token: &str) -> Result<AiApp, String> {
 
 /// Windows: the Claude desktop app samples the plan usage (`fh` = 5 h, `sd` = 7 days, in %)
 /// into %LOCALAPPDATA%\Claude-Data\<install>\plan-usage-history.json.
+/// Every plan-usage-history.json the Claude desktop app may keep: %LOCALAPPDATA%\Claude-Data\<id>
+/// on Windows; on Linux the Electron config folder (native, Flatpak or Snap builds).
+fn claude_history_files() -> Vec<PathBuf> {
+    let home = crate::util::home();
+    let mut bases: Vec<PathBuf> = Vec::new();
+    if let Some(l) = std::env::var_os("LOCALAPPDATA") {
+        bases.push(PathBuf::from(&l).join("Claude-Data"));
+        bases.push(PathBuf::from(&l).join("Claude"));
+    }
+    if let Some(a) = std::env::var_os("APPDATA") {
+        bases.push(PathBuf::from(a).join("Claude"));
+    }
+    let config = std::env::var_os("XDG_CONFIG_HOME").map(PathBuf::from).unwrap_or_else(|| home.join(".config"));
+    let data = std::env::var_os("XDG_DATA_HOME").map(PathBuf::from).unwrap_or_else(|| home.join(".local/share"));
+    for root in [config, data] {
+        for n in ["Claude", "Claude-Data", "claude", "claude-desktop", "Claude Desktop"] {
+            bases.push(root.join(n));
+        }
+    }
+    // sandboxed builds keep their own config folders
+    for (dir, subs) in [(home.join(".var/app"), ["config", "data"]), (home.join("snap"), ["current/.config", "current/.local/share"])] {
+        for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+            if !e.file_name().to_string_lossy().to_lowercase().contains("claude") {
+                continue;
+            }
+            for sub in subs {
+                for n in ["Claude", "Claude-Data", "claude", "claude-desktop"] {
+                    bases.push(e.path().join(sub).join(n));
+                }
+            }
+        }
+    }
+    bases.push(home.join("Library/Application Support/Claude"));
+    let mut out = Vec::new();
+    for b in bases {
+        let direct = b.join("plan-usage-history.json");
+        if direct.is_file() {
+            out.push(direct);
+        }
+        for e in std::fs::read_dir(&b).into_iter().flatten().flatten() {
+            let f = e.path().join("plan-usage-history.json");
+            if f.is_file() {
+                out.push(f);
+            }
+        }
+    }
+    out.sort();
+    out.dedup();
+    out
+}
+
 fn claude_desktop() -> Option<AiApp> {
-    let base = PathBuf::from(std::env::var_os("LOCALAPPDATA")?).join("Claude-Data");
     let mut best: Option<(i64, Vec<(i64, f32, f32)>)> = None;
-    for e in std::fs::read_dir(base).ok()?.flatten() {
-        let Some(v) = read_json(&e.path().join("plan-usage-history.json")) else { continue };
+    for f in claude_history_files() {
+        let Some(v) = read_json(&f) else { continue };
         let samples: Vec<(i64, f32, f32)> = v["samples"]
             .as_array()
             .map(|a| {

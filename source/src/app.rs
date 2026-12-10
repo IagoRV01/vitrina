@@ -177,7 +177,12 @@ impl App {
             plat,
             over: None,
             desk: None,
-            gpu: Gpu::new(),
+            gpu: {
+                let t = Instant::now();
+                let g = Gpu::new();
+                crate::util::log(&format!("GPU lista en {} ms", t.elapsed().as_millis()));
+                g
+            },
             tmeas: tsys.measurer(),
             text: Some(tsys),
             cursor: None,

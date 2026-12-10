@@ -24,7 +24,7 @@ cp scripts/user/instalar.sh scripts/user/desinstalar.sh "$L/"
 chmod +x "$L/vitrina" "$L"/*.sh
 cat > "$L/LEEME.txt" <<TXT
 Vitrina $VER — widgets de escritorio estilo macOS para Linux (Wayland con layer-shell:
-KDE Plasma 6, Hyprland, Sway, niri…; GNOME no). Requiere glibc 2.35 o posterior.
+KDE Plasma 6, Hyprland, Sway, niri…; GNOME no). Requiere glibc 2.34 o posterior.
 
 Instalar (sin root):   ./instalar.sh
 Desinstalar:           ./desinstalar.sh   (añade --todo para borrar también ajustes y notas)

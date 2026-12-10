@@ -120,6 +120,8 @@ thread_local! {
 }
 static DESK: AtomicIsize = AtomicIsize::new(0);
 static DESK_TOP: AtomicBool = AtomicBool::new(false);
+static START: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+static FIRST_FRAME: AtomicBool = AtomicBool::new(false);
 /// Explorer's top-level desktop window (the one holding the icons, SHELLDLL_DefView).
 static DESK_HOST: AtomicIsize = AtomicIsize::new(0);
 
@@ -326,6 +328,7 @@ fn work_area() -> RECT {
 
 // ---------------------------------------------------------------- start-up
 pub fn run(open_editor: bool) {
+    START.get_or_init(Instant::now);
     unsafe { SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
     let tid = unsafe { GetCurrentThreadId() };
     // make sure this thread has a message queue before anyone posts to it
@@ -665,6 +668,8 @@ impl App {
             let src = POINT { x: 0, y: 0 };
             if UpdateLayeredWindow(s.hwnd, screen, &pos, &size, d.dc, &src, 0, &blend, ULW_ALPHA) == 0 {
                 log("UpdateLayeredWindow falló");
+            } else if !FIRST_FRAME.swap(true, Ordering::Relaxed) {
+                log(&format!("primer fotograma a los {} ms", START.get().map(|t| t.elapsed().as_millis()).unwrap_or(0)));
             }
             ReleaseDC(std::ptr::null_mut(), screen);
         }
@@ -865,6 +870,39 @@ fn reg_set(path: &str, name: &str, value: Option<&str>) -> bool {
     r == 0
 }
 
+fn reg_set_dword(path: &str, name: &str, value: Option<u32>) -> bool {
+    use windows_sys::Win32::System::Registry::{RegDeleteKeyValueW, RegSetKeyValueW, HKEY_CURRENT_USER, REG_DWORD};
+    let (p, n) = (wide(path), wide(name));
+    let r = unsafe {
+        match value {
+            Some(v) => RegSetKeyValueW(HKEY_CURRENT_USER, p.as_ptr(), n.as_ptr(), REG_DWORD, &v as *const u32 as *const c_void, 4),
+            None => RegDeleteKeyValueW(HKEY_CURRENT_USER, p.as_ptr(), n.as_ptr()),
+        }
+    };
+    r == 0
+}
+
+/// Explorer waits ~10 s (and for the system to go idle) before starting the apps of the Run key.
+/// Vitrina asks it not to, for this user, so the widgets are there as soon as the desktop is.
+/// Only values Vitrina created are removed again on uninstall.
+const SERIALIZE_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Explorer\Serialize";
+
+fn fast_startup(on: bool) {
+    for name in ["StartupDelayInMSec", "WaitForIdleState"] {
+        let ours = reg_string(UNINSTALL_KEY, &format!("Creado{name}")).is_some();
+        if on {
+            if reg_dword(SERIALIZE_KEY, name).is_none() {
+                reg_set_dword(SERIALIZE_KEY, name, Some(0));
+                reg_set(UNINSTALL_KEY, &format!("Creado{name}"), Some("1"));
+            } else if !ours {
+                // the user (or another tool) set it already: leave their choice alone
+            }
+        } else if ours {
+            reg_set_dword(SERIALIZE_KEY, name, None);
+        }
+    }
+}
+
 /// Command-line output for a GUI-subsystem exe started from a console.
 pub fn attach_console() {
     use windows_sys::Win32::System::Console::{AttachConsole, ATTACH_PARENT_PROCESS};
@@ -943,12 +981,14 @@ pub fn install() -> Result<std::path::PathBuf, String> {
     reg_set(UNINSTALL_KEY, "DisplayIcon", Some(&exe_s));
     reg_set(UNINSTALL_KEY, "InstallLocation", Some(&dir.to_string_lossy()));
     reg_set(UNINSTALL_KEY, "UninstallString", Some(&format!("\"{exe_s}\" --desinstalar")));
+    fast_startup(true);
     Ok(exe)
 }
 
 /// Removes what `install` added. `all` also deletes the settings, notes and caches.
 pub fn uninstall(all: bool) {
     let _ = crate::ipc::send("quit");
+    fast_startup(false);
     reg_set(RUN_KEY, "Vitrina", None);
     {
         use windows_sys::Win32::System::Registry::{RegDeleteTreeW, HKEY_CURRENT_USER};

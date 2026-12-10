@@ -1,6 +1,6 @@
 [package]
 name = "vitrina"
-version = "0.2.1"
+version = "0.2.2"
 edition = "2021"
 description = "Widgets de escritorio estilo macOS para Linux (Wayland layer-shell) y Windows, dibujados con wgpu"
 license = "MIT"

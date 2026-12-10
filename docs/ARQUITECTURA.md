@@ -40,15 +40,18 @@ con Windows 11 (4K al 150 %, dos RTX 5060 Ti, tema oscuro).
     encola eventos que el bucle aplica (evita reentradas). Vidrio: no hay desenfoque del compositor, así
     que se difumina el fondo de pantalla (imagen `IMG_WALL`) y se dibuja detrás de las tarjetas.
     También instalación/desinstalación (`%LOCALAPPDATA%\Programs\Vitrina`, menú Inicio, clave Run,
-    entrada en Aplicaciones instaladas). Abrir el .exe descargado lo instala y lo lanza.
+    entrada en Aplicaciones instaladas, `Explorer\Serialize` StartupDelayInMSec/WaitForIdleState = 0 para
+    que Explorer no retrase el arranque; se marcan como «Creado…» y solo esos se borran al desinstalar).
+    GPU: DX12 primero (Vulkan de respaldo; `VITRINA_VULKAN=1` lo fuerza). Primer fotograma ≈ 0,8 s. Abrir el .exe descargado lo instala y lo lanza.
 - `ui.rs` modos (`Normal`, `Menu`, `Edit` = galería, `Settings`), entrada, colocación, órdenes IPC.
 - `widgets.rs` dibujo de cada widget. Tamaños: pequeño 170, mediano 364x170, grande 364x364.
 - `ai.rs` límites de IA (solo lectura, nunca escribe en ficheros de otras apps):
   - Claude: `~/.claude/.credentials.json` (`claudeAiOauth.accessToken`, `expiresAt` ms) →
     `GET api.anthropic.com/api/oauth/usage` con `anthropic-beta: oauth-2025-04-20` (`five_hour` /
     `seven_day`: `utilization` 0–100, `resets_at`). No renueva tokens caducados (rotarían los de Claude
-    Code). En Windows, si no hay credenciales: la app de escritorio guarda muestras en
-    `%LOCALAPPDATA%\Claude-Data\<id>\plan-usage-history.json` (`samples[].u.fh` / `.sd` en %, `t` ms),
+    Code). Si no hay credenciales: la app de escritorio guarda muestras en `plan-usage-history.json`
+    (`%LOCALAPPDATA%\Claude-Data\<id>\` en Windows; `~/.config/Claude[...]`, Flatpak `~/.var/app/*claude*`
+    o Snap en Linux: `claude_history_files()`) (`samples[].u.fh` / `.sd` en %, `t` ms),
     sin hora de reinicio (se estima: «≤»).
   - Codex: `~/.codex/auth.json` (`tokens.access_token`, `tokens.account_id`) →
     `GET chatgpt.com/backend-api/wham/usage` (`rate_limit.primary_window|secondary_window`:

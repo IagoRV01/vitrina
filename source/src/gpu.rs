@@ -53,16 +53,23 @@ pub struct Gpu {
 impl Gpu {
     pub fn new() -> Gpu {
         #[cfg(windows)]
-        let (backends, power) = (wgpu::Backends::DX12 | wgpu::Backends::VULKAN, wgpu::PowerPreference::LowPower);
+        let (backends, power) = (if std::env::var_os("VITRINA_VULKAN").is_some() { wgpu::Backends::VULKAN } else { wgpu::Backends::DX12 }, wgpu::PowerPreference::LowPower);
         #[cfg(not(windows))]
         let (backends, power) = (wgpu::Backends::VULKAN | wgpu::Backends::GL, wgpu::PowerPreference::HighPerformance);
-        let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor { backends, ..Default::default() });
-        let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
-            power_preference: power,
-            compatible_surface: None,
-            force_fallback_adapter: false,
-        }))
-        .expect("no hay GPU compatible (Vulkan/DirectX 12)");
+        let pick = |b: wgpu::Backends| {
+            let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor { backends: b, ..Default::default() });
+            let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+                power_preference: power,
+                compatible_surface: None,
+                force_fallback_adapter: false,
+            }))
+            .ok()?;
+            Some((instance, adapter))
+        };
+        // DirectX 12 first on Windows (no Vulkan loader to scan); anything else as a fallback
+        let (instance, adapter) = pick(backends)
+            .or_else(|| pick(wgpu::Backends::all() - backends))
+            .expect("no hay GPU compatible (Vulkan/DirectX 12)");
         crate::util::log(&format!("GPU: {} ({:?})", adapter.get_info().name, adapter.get_info().backend));
         let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
             label: Some("vitrina"),
