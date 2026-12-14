@@ -1,6 +1,11 @@
-## Vitrina 0.2.2
+## Vitrina 0.2.3
 
 Widgets de escritorio estilo macOS para **Windows 10/11** y Linux (Wayland).
+
+### Cambios en 0.2.3
+- **Iconos reales** de Claude, Codex y Antigravity en el widget «Límites de IA»: se toman de las apps
+  instaladas en el equipo (Windows) o de sus webs oficiales, y se guardan en caché. Codex cambia de
+  versión clara a oscura según el tema.
 
 ### Cambios en 0.2.2
 - **Windows arranca antes**: Windows retrasa unos 10 s los programas de inicio; al instalar, Vitrina quita

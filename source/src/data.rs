@@ -13,6 +13,8 @@ pub const IMG_ART: u64 = 1;
 /// Windows: the blurred desktop wallpaper behind glass widgets.
 #[allow(dead_code)]
 pub const IMG_WALL: u64 = 2;
+/// AI app icons: IMG_AI + app index * 2 + (dark theme).
+pub const IMG_AI: u64 = 20;
 pub fn img_photo(widget: u64) -> u64 {
     1000 + widget
 }

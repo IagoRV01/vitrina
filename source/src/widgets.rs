@@ -894,6 +894,13 @@ fn ai_color(id: &str, cx: &Ctx) -> Col {
 /// Small app badge with a generic symbol: asterisk (Claude), prompt (Codex), chevron (Antigravity).
 fn ai_badge(p: &mut Painter, id: &str, x: f32, y: f32, s: f32, cx: &Ctx) {
     let r = Rect::new(x, y, s, s);
+    // the real app icon when it could be loaded (from the installed app or its website)
+    let img = crate::ai::icon_id(id, cx.th.dark);
+    if cx.imgs.contains_key(&img) {
+        p.image(img, r, s * 0.24, [0.0, 0.0, 1.0, 1.0], 1.0);
+        p.stroke(r, s * 0.24, 0.6, alpha(cx.th.text, 0.1));
+        return;
+    }
     let (cxx, cyy) = (r.cx(), r.cy());
     match id {
         "claude" => {
@@ -977,7 +984,7 @@ fn ai(p: &mut Painter, w: &WidgetCfg, r: Rect, cx: &Ctx) {
                 let col = ai_color(&a.id, cx);
                 ring(p, x, y, 22.0, 5.5, f.unwrap_or(0.0), ai_bar_col(&a.id, f.unwrap_or(1.0), cx), cx);
                 ring(p, x, y, 14.0, 4.0, wk.unwrap_or(0.0), alpha(col, 0.55), cx);
-                ai_badge(p, &a.id, x - 6.5, y - 6.5, 13.0, cx);
+                ai_badge(p, &a.id, x - 9.0, y - 9.0, 18.0, cx);
                 let name_col = if a.found { cx.th.text } else { cx.th.text3 };
                 p.text_fit(x, y + 40.0, &a.name, 10.5, W::Semibold, name_col, Align::Center, cw - 2.0);
                 p.text(x, y + 57.0, &pct_txt(f), 13.0, W::Semibold, if a.found { cx.th.text } else { cx.th.text3 }, Align::Center);

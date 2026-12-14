@@ -63,6 +63,10 @@ con Windows 11 (4K al 150 %, dos RTX 5060 Ti, tema oscuro).
     Antigravity abierto; HTTPS con certificado propio (verificador local). Formato sin probar en vivo
     (el usuario no lo tenía abierto): `ag_buckets` busca cualquier `remainingFraction` y clasifica por
     texto (week/7d → semanal). Tests en `ai.rs`.
+  - Iconos (`load_icons`): Windows lee los del paquete MSIX instalado (raíz de
+    `HKCU\...\AppModel\Repository\Packages\<Claude_|OpenAI.Codex_>*` → `PackageRootFolder\assets`);
+    si no, los descarga de claude.ai / openai.com / antigravity.google a `<cache>/iconos/` (14 días).
+    El repo es público: no incluir logos en él. Imágenes `IMG_AI + índice*2 + oscuro`.
   - Caché de la última lectura en `<cache>/ia.json` (y la última respuesta de Antigravity sin datos
     personales en `<cache>/antigravity-*.json`). Cada app se relee al arrancar, cada 5 min y, como mucho
     una vez por minuto, cuando cambian sus ficheros (`signature()`); clic en el widget = actualizar ya.

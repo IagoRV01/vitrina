@@ -108,6 +108,10 @@ fn pct(v: &Value) -> Option<f32> {
 }
 
 pub fn ai_loop(tx: Tx, rx: mpsc::Receiver<()>) {
+    {
+        let t = tx.clone();
+        std::thread::Builder::new().name("iconos".into()).spawn(move || load_icons(t)).ok();
+    }
     let mut apps: Vec<AiApp> = load_cache();
     for (id, name) in APPS {
         if !apps.iter().any(|a| a.id == id) {
@@ -896,5 +900,176 @@ mod tests {
         let s = vec![(0, 0.0, 0.1), (3600, 0.1, 0.12), (7200, 0.2, 0.13)];
         let w = estimate(&s, |x| x.1, 0.2, 5 * 3600);
         assert_eq!(w.resets, Some(3600 + 5 * 3600));
+    }
+}
+
+// ---------------------------------------------------------------- app icons
+/// Image id of an app's icon tile for the light (dark = false) or dark theme.
+pub fn icon_id(app: &str, dark: bool) -> u64 {
+    let k = APPS.iter().position(|(id, _)| *id == app).unwrap_or(0) as u64;
+    crate::data::IMG_AI + k * 2 + dark as u64
+}
+
+/// Where each icon comes from: the app installed on this computer when it is there (its own
+/// icon files), otherwise the official website. Logos are fetched at run time and cached; the
+/// repository ships none of them.
+struct IconSrc {
+    id: &'static str,
+    /// (light-theme picture, dark-theme picture); for plated icons both are the same tile
+    local: fn() -> Option<(image::RgbaImage, image::RgbaImage)>,
+    url: &'static str,
+    /// the downloaded picture already is a full tile (its own background)
+    plated: bool,
+}
+
+const ICONS: [IconSrc; 3] = [
+    IconSrc { id: "claude", local: claude_icon_local, url: "https://claude.ai/apple-touch-icon.png", plated: true },
+    IconSrc { id: "codex", local: codex_icon_local, url: "https://openai.com/apple-icon.png", plated: true },
+    IconSrc { id: "antigravity", local: no_icon, url: "https://antigravity.google/assets/image/antigravity-logo.png", plated: false },
+];
+
+const TILE: u32 = 128;
+
+fn no_icon() -> Option<(image::RgbaImage, image::RgbaImage)> {
+    None
+}
+
+/// Root folders of installed MSIX packages whose full name starts with `prefix` (Windows).
+#[cfg(windows)]
+fn package_roots(prefix: &str) -> Vec<PathBuf> {
+    use windows_sys::Win32::System::Registry::{RegCloseKey, RegEnumKeyExW, RegOpenKeyExW, HKEY, HKEY_CURRENT_USER, KEY_READ};
+    let base = r"Software\Classes\Local Settings\Software\Microsoft\Windows\CurrentVersion\AppModel\Repository\Packages";
+    let wide: Vec<u16> = base.encode_utf16().chain(std::iter::once(0)).collect();
+    let mut out = Vec::new();
+    unsafe {
+        let mut key: HKEY = std::ptr::null_mut();
+        if RegOpenKeyExW(HKEY_CURRENT_USER, wide.as_ptr(), 0, KEY_READ, &mut key) != 0 {
+            return out;
+        }
+        let mut i = 0;
+        loop {
+            let mut buf = [0u16; 512];
+            let mut len = buf.len() as u32;
+            if RegEnumKeyExW(key, i, buf.as_mut_ptr(), &mut len, std::ptr::null(), std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut()) != 0 {
+                break;
+            }
+            i += 1;
+            let name = String::from_utf16_lossy(&buf[..len as usize]);
+            if name.starts_with(prefix) {
+                if let Some(root) = crate::plat::reg_string(&format!(r"{base}\{name}"), "PackageRootFolder") {
+                    out.push(PathBuf::from(root));
+                }
+            }
+        }
+        RegCloseKey(key);
+    }
+    // newest version last
+    out.sort();
+    out
+}
+
+#[cfg(not(windows))]
+fn package_roots(_prefix: &str) -> Vec<PathBuf> {
+    Vec::new()
+}
+
+fn open_png(p: &Path) -> Option<image::RgbaImage> {
+    image::open(p).ok().map(|i| i.to_rgba8())
+}
+
+fn claude_icon_local() -> Option<(image::RgbaImage, image::RgbaImage)> {
+    let root = package_roots("Claude_").pop()?;
+    let a = root.join("assets");
+    let img = ["Square44x44Logo.targetsize-256.png", "Square310x310Logo.png", "Square150x150Logo.scale-400.png"]
+        .iter()
+        .find_map(|f| open_png(&a.join(f)))?;
+    let t = tile(&img, None, 1.0);
+    Some((t.clone(), t))
+}
+
+fn codex_icon_local() -> Option<(image::RgbaImage, image::RgbaImage)> {
+    let root = package_roots("OpenAI.Codex_").pop()?;
+    let a = root.join("assets");
+    // white knot (for dark tiles) and black knot (for light tiles), as the app ships them
+    let white = open_png(&a.join("Square44x44Logo.targetsize-256_altform-unplated.png"))?;
+    let black = open_png(&a.join("Square44x44Logo.targetsize-256_altform-lightunplated.png")).unwrap_or_else(|| invert(&white));
+    Some((tile(&black, Some([255, 255, 255]), 0.78), tile(&white, Some([12, 12, 12]), 0.78)))
+}
+
+fn invert(img: &image::RgbaImage) -> image::RgbaImage {
+    let mut o = img.clone();
+    for p in o.pixels_mut() {
+        p[0] = 255 - p[0];
+        p[1] = 255 - p[1];
+        p[2] = 255 - p[2];
+    }
+    o
+}
+
+/// A TILE×TILE square: `img` scaled to `scale` of the tile, centred on `bg` (or the picture
+/// itself filling the tile when it already has its own background).
+fn tile(img: &image::RgbaImage, bg: Option<[u8; 3]>, scale: f32) -> image::RgbaImage {
+    use image::imageops::FilterType;
+    let Some(bg) = bg else {
+        return image::imageops::resize(img, TILE, TILE, FilterType::Lanczos3);
+    };
+    let mut t = image::RgbaImage::from_pixel(TILE, TILE, image::Rgba([bg[0], bg[1], bg[2], 255]));
+    let side = (TILE as f32 * scale).round() as u32;
+    let (w, h) = if img.width() >= img.height() {
+        (side, (side as f32 * img.height() as f32 / img.width() as f32).round().max(1.0) as u32)
+    } else {
+        ((side as f32 * img.width() as f32 / img.height() as f32).round().max(1.0) as u32, side)
+    };
+    let small = image::imageops::resize(img, w, h, FilterType::Lanczos3);
+    image::imageops::overlay(&mut t, &small, ((TILE - w) / 2) as i64, ((TILE - h) / 2) as i64);
+    t
+}
+
+fn fetch_icon(url: &str, cache: &Path) -> Option<image::RgbaImage> {
+    let fresh = std::fs::metadata(cache)
+        .and_then(|m| m.modified())
+        .map(|t| t.elapsed().map(|e| e < Duration::from_secs(14 * 86400)).unwrap_or(true))
+        .unwrap_or(false);
+    if !fresh {
+        for ua in [concat!("vitrina/", env!("CARGO_PKG_VERSION")), "Mozilla/5.0 (compatible; vitrina)"] {
+            let r = ureq::AgentBuilder::new().timeout(Duration::from_secs(15)).user_agent(ua).build().get(url).call();
+            if let Ok(r) = r {
+                let mut v = Vec::new();
+                use std::io::Read;
+                if r.into_reader().take(4 << 20).read_to_end(&mut v).is_ok() && image::load_from_memory(&v).is_ok() {
+                    let _ = std::fs::create_dir_all(cache.parent().unwrap_or(Path::new(".")));
+                    let _ = std::fs::write(cache, &v);
+                    break;
+                }
+            }
+        }
+    }
+    image::open(cache).ok().map(|i| i.to_rgba8())
+}
+
+/// Loads the three app icons (local first, then the web) and sends them as images.
+pub fn load_icons(tx: Tx) {
+    for s in &ICONS {
+        let pair = (s.local)().or_else(|| {
+            let cache = crate::util::cache_dir().join("iconos").join(format!("{}.png", s.id));
+            let img = fetch_icon(s.url, &cache)?;
+            Some(if s.plated {
+                // the web logos come as black-on-white (OpenAI) or full-colour tiles (Claude)
+                let light = tile(&img, None, 1.0);
+                let dark = if s.id == "codex" { invert(&light) } else { light.clone() };
+                (light, dark)
+            } else {
+                (tile(&img, Some([255, 255, 255]), 0.86), tile(&img, Some([28, 28, 30]), 0.86))
+            })
+        });
+        match pair {
+            Some((light, dark)) => {
+                for (img, d) in [(light, false), (dark, true)] {
+                    let (w, h) = img.dimensions();
+                    let _ = tx.send(Msg::Image { id: icon_id(s.id, d), w, h, rgba: img.into_raw() });
+                }
+            }
+            None => log(&format!("sin icono de {}: se dibuja uno genérico", s.id)),
+        }
     }
 }
