@@ -307,7 +307,7 @@ impl App {
                 let ws = s.layer.wl_surface().clone();
                 ws.frame(&qh, ws.clone());
                 s.frame_pending = Some(Instant::now());
-                self.gpu.render(c, p);
+                self.gpu.render(c, p, None);
             }
         }
     }

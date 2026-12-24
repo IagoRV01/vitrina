@@ -1,7 +1,8 @@
 // Vitrina: one instanced SDF pipeline for every 2D primitive (physical pixels).
 struct Globals {
     size: vec2<f32>,
-    pad: vec2<f32>,
+    // top-left corner of the canvas inside the surface it is a part of
+    origin: vec2<f32>,
 };
 
 @group(0) @binding(0) var<uniform> G: Globals;
@@ -51,7 +52,8 @@ fn vs(v: VIn) -> VOut {
     let hi = v.rect.xy + v.rect.zw + vec2<f32>(m, m);
     let p = mix(lo, hi, c);
     var o: VOut;
-    o.pos = vec4<f32>(p.x / G.size.x * 2.0 - 1.0, 1.0 - p.y / G.size.y * 2.0, 0.0, 1.0);
+    let q = (p - G.origin) / G.size * 2.0;
+    o.pos = vec4<f32>(q.x - 1.0, 1.0 - q.y, 0.0, 1.0);
     o.px = p;
     o.tuv = mix(v.uv.xy, v.uv.zw, c);
     o.rect = v.rect;

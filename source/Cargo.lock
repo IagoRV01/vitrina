@@ -3,6 +3,12 @@
 version = 4
 
 [[package]]
+name = "ab_glyph_rasterizer"
+version = "0.1.10"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "366ffbaa4442f4684d91e2cd7c5ea7c4ed8add41959a31447066e279e432b618"
+
+[[package]]
 name = "adler2"
 version = "2.0.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2077,8 +2083,9 @@ checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
 
 [[package]]
 name = "vitrina"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
+ "ab_glyph_rasterizer",
  "bytemuck",
  "chrono",
  "chrono-tz",
@@ -2092,6 +2099,7 @@ dependencies = [
  "serde_json",
  "smithay-client-toolkit",
  "toml 0.8.23",
+ "ttf-parser",
  "ureq",
  "wayland-backend",
  "wayland-client",

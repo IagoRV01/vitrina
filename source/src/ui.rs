@@ -1044,7 +1044,7 @@ impl App {
             self.over_dirty = true;
         }
         if self.desk_dirty || self.over_dirty {
-            self.gpu.sync_images(&self.images);
+            self.gpu.sync_images(&mut self.images);
         }
         if self.desk_dirty && self.ready(Which::Desk) {
             self.desk_dirty = false;
@@ -1074,7 +1074,7 @@ impl App {
     pub fn render_pixels(&mut self, which: Which) -> Option<(u32, u32, Vec<u8>)> {
         let (w, h, scale) = self.surf_mut(which).map(|s| (s.w, s.h, s.scale))?;
         let (pw, ph) = ((w as f32 * scale) as u32, (h as f32 * scale) as u32);
-        self.gpu.sync_images(&self.images);
+        self.gpu.sync_images(&mut self.images);
         let mut canvas = self.gpu.create_offscreen(pw, ph);
         let mut text = self.text.take()?;
         let mut p = Painter::new(&mut text, scale);
@@ -1082,10 +1082,11 @@ impl App {
             Which::Desk => self.draw_desk(&mut p),
             _ => self.draw_over(&mut p),
         }
-        self.gpu.render(&mut canvas, &mut p);
+        let mut px = vec![0u8; (pw * ph * 4) as usize];
+        self.gpu.render(&mut canvas, &mut p, Some(&mut px));
         drop(p);
         self.text = Some(text);
-        Some((pw, ph, canvas.pixels))
+        Some((pw, ph, px))
     }
 
     fn render(&mut self, which: Which) {

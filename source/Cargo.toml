@@ -1,6 +1,6 @@
 [package]
 name = "vitrina"
-version = "0.3.0"
+version = "0.3.1"
 edition = "2021"
 description = "Widgets de escritorio estilo macOS para Linux (Wayland layer-shell) y Windows, dibujados con wgpu"
 license = "MIT"
@@ -9,7 +9,8 @@ license = "MIT"
 wgpu = "27"
 pollster = "0.4"
 bytemuck = { version = "1", features = ["derive"] }
-fontdue = "0.9"
+ttf-parser = "0.25"
+ab_glyph_rasterizer = "0.1"
 chrono = "0.4"
 chrono-tz = "0.10"
 serde = { version = "1", features = ["derive"] }
@@ -18,6 +19,10 @@ toml = "0.8"
 ureq = { version = "2", features = ["json"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp"] }
+
+[dev-dependencies]
+# only to check that our glyphs match a reference rasterizer
+fontdue = "0.9"
 
 [target.'cfg(target_os = "linux")'.dependencies]
 smithay-client-toolkit = "0.20"

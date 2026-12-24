@@ -90,6 +90,24 @@ con Windows 11 (4K al 150 %, dos RTX 5060 Ti, tema oscuro).
 `type TEXTO`, `key esc|enter|back`, `menu ID`, `settings ID`, `layer top|bottom`, `shot desk|over FICHERO`
 (solo Windows). Coordenadas lógicas.
 
+- `t3.rs` cuentas de **T3 Code** (`~/.t3/caches/*.json`, un fichero por proveedor; `T3CODE_HOME`): se usa
+  `usageLimits.windows` (`kind` session/weekly, `usedPercent`, `resetsAt`), `auth.label` (plan) y el nombre
+  puesto en `userdata/settings.json`. Nunca se abren `userdata/secrets` ni la base de datos; el correo no se
+  guarda ni se muestra (`ai::fingerprint`). `combine()` une por cuenta (workspaceId = organización de Claude
+  / `account_id` de Codex) lo que lee `ai.rs` y lo de T3 y se queda con lo más reciente; varias entradas de
+  T3 con el mismo inicio de sesión salen una vez; nombres repetidos se numeran. T3 solo refresca mientras
+  está abierto: Vitrina mira sus ficheros cada 15 s. Antigravity tiene dos cupos (`groups`): Gemini y «3p».
+
+## Memoria (0.3.1): de ~690 a ~195 MB privados en Windows con 4 widgets
+- La ventana **desk** de Windows solo mide lo que ocupan los widgets (`desk_rect`; pantalla completa mientras
+  se arrastra). `Canvas::origin` desplaza el dibujo; el ratón se encola en coordenadas de pantalla.
+- `render` escribe directamente en el DIB; `ImgData.rgba` se vacía al subirla a la GPU.
+- `MemoryHints::MemoryUsage`: por defecto wgpu reserva cientos de MB.
+- `text.rs` lee cada glifo al dibujarlo (ttf-parser + ab_glyph_rasterizer); fontdue cargaba 85 MB (queda solo
+  como referencia en los tests).
+- `last_line_with`: los registros de sesión de Codex llegan a 800 MB; no leerlos nunca enteros.
+- Suelo: un dispositivo DX12 vacío de NVIDIA ya ocupa ~145 MB (Vulkan ~85, pero carga capas de terceros).
+
 ## Liquid Glass (0.3.0)
 - Material en `shader.wgsl` `glass()` (kind 7, `Painter::glass`): bisel convexo + Snell (n=1,5), dispersión
   en el borde, desenfoque Vogel sobre mipmaps, tono que comprime el brillo y conserva el color, borde de
@@ -101,11 +119,12 @@ con Windows 11 (4K al 150 %, dos RTX 5060 Ti, tema oscuro).
 - Pruebas: `VITRINA_WALL=imagen` cambia el fondo en Windows; `ctl shot` en Linux dibuja fuera de pantalla
   (no molesta si hay un juego abierto).
 - Pendiente (24-12-2026): medir CPU en reposo en la BC-250, ver menú/galería allí, compilar la release de
-  Linux (`build_release_linux.sh`, usa la BC-250) y publicar v0.3.0.
+  Linux (`build_release_linux.sh`, usa la BC-250) y publicar. La 0.3.1 (T3 y memoria) no se ha compilado aún en Linux.
 
 ## Cuidado
 - Rutas de Windows en Python: usar cadenas raw o el Edit tool (`'\4'` se convirtió en un carácter de control).
 - Ficheros .sh con LF (`.gitattributes`).
 - La BC-250 la usa el usuario: las pruebas pintan en su escritorio. Volver a `layer bottom` al acabar.
-- En el PC no abrir ventanas visibles: usar `scripts/win_test.sh` (fuera de pantalla).
+- En el PC no abrir ventanas visibles: usar `scripts/win_test.sh` (fuera de pantalla). Para instalar en él:
+  `scripts/install_windows.ps1` desde el panel Terminal.
 - Nunca imprimir tokens al depurar `ai.rs`.

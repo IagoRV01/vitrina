@@ -14,6 +14,7 @@ mod plat;
 #[cfg_attr(target_os = "linux", path = "sys_linux.rs")]
 #[cfg_attr(windows, path = "sys_win.rs")]
 mod sys;
+mod t3;
 mod text;
 mod theme;
 mod ui;

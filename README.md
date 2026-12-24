@@ -5,7 +5,8 @@ propio renderizador 2D (SDF) y tipografía Inter embebida; sin toolkits de inter
 
 Widgets: Reloj (ciudad y reloj mundial), Calendario, Tiempo (Open-Meteo), Monitor del sistema
 (CPU/GPU/RAM/temperatura), Baterías, Notas, Recordatorios, Música, Fotos y **Límites de IA**
-(lo que te queda de Claude, Codex y Antigravity en la ventana de 5 horas y en la semanal).
+(lo que te queda de Claude, Codex y Antigravity en la ventana de 5 horas y en la semanal, también de las
+cuentas que uses en T3 Code).
 
 - Abre «Vitrina»/«Widgets» (o ejecuta `vitrina`) para la galería: clic o arrastre para añadir, «−» para quitar.
 - Arrastra los widgets en el escritorio; se alinean con los demás.
@@ -25,5 +26,8 @@ arranca con Windows. Se desinstala desde Configuración → Aplicaciones. Datos 
 Lee, sin modificar nada, los inicios de sesión que ya tienes en el equipo:
 Claude Code (`~/.claude/.credentials.json`) o la app de escritorio de Claude en Windows, Codex
 (`~/.codex`) y Antigravity (mientras está abierto). Los tokens solo se envían al servicio que los emitió.
+
+Si usas **T3 Code**, añade todas sus cuentas con los límites que T3 guarda en `~/.t3/caches` (no toca sus
+inicios de sesión). Dos cuentas con el mismo nombre se numeran; si las renombras en T3, sale el nombre.
 
 Compilar: ver `docs/ARQUITECTURA.md`.

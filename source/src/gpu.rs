@@ -27,8 +27,9 @@ enum Out {
 
 pub struct Canvas {
     out: Out,
-    /// Off-screen canvases: the last frame, BGRA premultiplied, tightly packed rows.
-    pub pixels: Vec<u8>,
+    /// Physical position of this canvas inside the area the painter draws (a window that only
+    /// covers a part of the screen).
+    pub origin: (f32, f32),
     uniform: wgpu::Buffer,
     bg0: wgpu::BindGroup,
     inst_buf: wgpu::Buffer,
@@ -74,6 +75,8 @@ impl Gpu {
         let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
             label: Some("vitrina"),
             required_limits: wgpu::Limits::downlevel_defaults().using_resolution(adapter.limits()),
+            // small heaps that grow on demand; the default reserves hundreds of MB up front
+            memory_hints: wgpu::MemoryHints::MemoryUsage,
             ..Default::default()
         }))
         .expect("no se pudo crear el dispositivo GPU");
@@ -379,7 +382,7 @@ impl Gpu {
             usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
-        Canvas { out, pixels: Vec::new(), uniform, bg0, inst_buf, inst_cap }
+        Canvas { out, origin: (0.0, 0.0), uniform, bg0, inst_buf, inst_cap }
     }
 
     pub fn resize(&self, c: &mut Canvas, w: u32, h: u32) {
@@ -396,7 +399,6 @@ impl Gpu {
                 if *ow != w || *oh != h {
                     let (tex, buf) = self.offscreen_targets(w, h);
                     c.out = Out::Offscreen { tex, buf, w, h };
-                    c.pixels.clear();
                 }
             }
         }
@@ -418,18 +420,22 @@ impl Gpu {
         }
     }
 
-    pub fn sync_images(&mut self, store: &HashMap<u64, ImgData>) {
-        for (id, d) in store {
+    /// Uploads new pictures. Their pixels are dropped from RAM afterwards: only the GPU needs them.
+    pub fn sync_images(&mut self, store: &mut HashMap<u64, ImgData>) {
+        for (id, d) in store.iter_mut() {
             let stale = self.images.get(id).map(|t| t.gen != d.gen).unwrap_or(true);
-            if stale && d.w > 0 && d.h > 0 {
+            if stale && d.w > 0 && d.h > 0 && d.rgba.len() >= (d.w * d.h * 4) as usize {
                 let (tex, bg) = Self::make_img_bg(&self.device, &self.queue, &self.bgl1, d.w, d.h, &d.rgba, matches!(*id, crate::data::IMG_WALL | crate::data::IMG_SCREEN));
                 self.images.insert(*id, ImgTex { gen: d.gen, _tex: tex, bg });
+                d.rgba = Vec::new();
             }
         }
         self.images.retain(|id, _| store.contains_key(id));
     }
 
-    pub fn render(&mut self, c: &mut Canvas, p: &mut Painter) {
+    /// Draws a frame. Off-screen canvases hand it over in `dst`: BGRA premultiplied, tightly
+    /// packed rows, straight from the GPU buffer without a copy in between.
+    pub fn render(&mut self, c: &mut Canvas, p: &mut Painter, dst: Option<&mut [u8]>) {
         let ups = std::mem::take(&mut p.text.uploads);
         self.upload_atlas(&ups);
         let (frame, size) = match &c.out {
@@ -462,7 +468,7 @@ impl Gpu {
         if n > 0 {
             self.queue.write_buffer(&c.inst_buf, 0, bytemuck::cast_slice(&p.insts));
         }
-        let g: [f32; 4] = [size.0 as f32, size.1 as f32, 0.0, 0.0];
+        let g: [f32; 4] = [size.0 as f32, size.1 as f32, c.origin.0, c.origin.1];
         self.queue.write_buffer(&c.uniform, 0, bytemuck::cast_slice(&g));
         let view = match (&frame, &c.out) {
             (Some(f), _) => f.texture.create_view(&Default::default()),
@@ -518,11 +524,10 @@ impl Gpu {
                 let _ = self.device.poll(wgpu::PollType::wait_indefinitely());
                 let (w, h) = (*w as usize, *h as usize);
                 let pr = padded_row(w as u32) as usize;
-                {
+                if let Some(dst) = dst.filter(|d| d.len() >= w * h * 4) {
                     let data = slice.get_mapped_range();
-                    c.pixels.resize(w * h * 4, 0);
                     for y in 0..h {
-                        c.pixels[y * w * 4..(y + 1) * w * 4].copy_from_slice(&data[y * pr..y * pr + w * 4]);
+                        dst[y * w * 4..(y + 1) * w * 4].copy_from_slice(&data[y * pr..y * pr + w * 4]);
                     }
                 }
                 buf.unmap();

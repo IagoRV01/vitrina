@@ -362,15 +362,10 @@ impl<'a> Painter<'a> {
         let (bx, by) = self.tp(x0, y);
         let by = by.round();
         let mut pen = bx;
-        let mut prev: Option<u16> = None;
         for ch in s.chars() {
-            let (gi, adv, kern) = {
-                let f = &self.text.fonts[fi];
-                let gi = f.lookup_glyph_index(ch);
-                let kern = prev.and_then(|p| f.horizontal_kern_indexed(p, gi, px)).unwrap_or(0.0);
-                (gi, f.metrics_indexed(gi, px).advance_width, kern)
-            };
-            pen += kern;
+            let f = &self.text.fonts[fi];
+            let gi = f.index(ch);
+            let adv = f.advance(gi, px);
             if let Some(g) = self.text.glyph(fi, gi, px) {
                 let gx = (pen + g.xmin).round();
                 let gy = by - g.ymin - g.h;
@@ -401,7 +396,6 @@ impl<'a> Painter<'a> {
                 );
             }
             pen += adv + tracking * sc;
-            prev = Some(gi);
         }
         width
     }

@@ -1,6 +1,7 @@
-//! Windows back-end. Two per-pixel-alpha layered windows cover the primary monitor's work area:
-//! the desktop window (kept at the bottom of the z-order, never activated) and, while a menu,
-//! the gallery or a settings panel is open, a topmost overlay that takes the keyboard.
+//! Windows back-end. Two per-pixel-alpha layered windows: the desktop window (kept at the bottom
+//! of the z-order, never activated), only as big as the area the widgets use, because every
+//! frame lives in RAM several times; and, while a menu, the gallery or a settings panel is
+//! open, a topmost overlay over the whole work area that takes the keyboard.
 //! Frames are drawn off-screen with wgpu, read back and handed to UpdateLayeredWindow, which
 //! also makes every fully transparent pixel click-through.
 //!
@@ -19,7 +20,7 @@ use std::sync::mpsc;
 use std::time::{Duration, Instant};
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::{
-    CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, GetDC, ReleaseDC, ScreenToClient, SelectObject, AC_SRC_ALPHA,
+    CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, GetDC, ReleaseDC, ClientToScreen, SelectObject, AC_SRC_ALPHA,
     AC_SRC_OVER, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, BLENDFUNCTION, DIB_RGB_COLORS, HBITMAP, HDC, HGDIOBJ,
 };
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -60,6 +61,15 @@ pub struct Plat {
     wall_sent: Option<String>,
 }
 
+impl Plat {
+    /// The work area as our windows see it: position (moved away in test mode) and size.
+    fn full(&self) -> (i32, i32, u32, u32) {
+        let a = self.area;
+        let d = if self.offscreen { -32000 } else { 0 };
+        (a.left + d, a.top + d, (a.right - a.left).max(1) as u32, (a.bottom - a.top).max(1) as u32)
+    }
+}
+
 struct Dib {
     dc: HDC,
     bmp: HBITMAP,
@@ -87,6 +97,7 @@ pub struct Surf {
     pub h: u32,
     pub scale: f32,
     pub frame_pending: Option<Instant>,
+    /// the window itself, in physical screen pixels (`w`×`h` is always the whole work area)
     x: i32,
     y: i32,
     pw: u32,
@@ -181,6 +192,14 @@ fn hi(v: isize) -> i32 {
     ((v >> 16) & 0xffff) as i16 as i32
 }
 
+/// Mouse position of a message in screen pixels: the desktop window moves with its widgets, so
+/// client coordinates would jump between queueing and handling.
+fn at(hwnd: HWND, lp: LPARAM) -> (f32, f32) {
+    let mut pt = POINT { x: lo(lp), y: hi(lp) };
+    unsafe { ClientToScreen(hwnd, &mut pt) };
+    (pt.x as f32, pt.y as f32)
+}
+
 // ---------------------------------------------------------------- window procedure
 unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     let is_desk = hwnd as isize == DESK.load(Ordering::Relaxed);
@@ -193,7 +212,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 TrackMouseEvent(&mut tme);
                 TRACKING.with(|t| t.borrow_mut().push(key));
             }
-            push(Ev::Motion(hwnd, lo(lp) as f32, hi(lp) as f32));
+            let (x, y) = at(hwnd, lp);
+            push(Ev::Motion(hwnd, x, y));
             0
         }
         WM_MOUSELEAVE => {
@@ -205,20 +225,20 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         WM_LBUTTONDOWN | WM_RBUTTONDOWN => {
             SetCapture(hwnd);
             let b = if msg == WM_LBUTTONDOWN { BTN_LEFT } else { BTN_RIGHT };
-            push(Ev::Press(hwnd, b, lo(lp) as f32, hi(lp) as f32));
+            let (x, y) = at(hwnd, lp);
+            push(Ev::Press(hwnd, b, x, y));
             0
         }
         WM_LBUTTONUP | WM_RBUTTONUP => {
             ReleaseCapture();
             let b = if msg == WM_LBUTTONUP { BTN_LEFT } else { BTN_RIGHT };
-            push(Ev::Release(hwnd, b, lo(lp) as f32, hi(lp) as f32));
+            let (x, y) = at(hwnd, lp);
+            push(Ev::Release(hwnd, b, x, y));
             0
         }
         WM_MOUSEWHEEL => {
             let delta = hi(wp as isize) as f32 / 120.0;
-            let mut pt = POINT { x: lo(lp), y: hi(lp) };
-            ScreenToClient(hwnd, &mut pt);
-            push(Ev::Scroll(hwnd, pt.x as f32, pt.y as f32, -delta * 40.0));
+            push(Ev::Scroll(hwnd, lo(lp) as f32, hi(lp) as f32, -delta * 40.0));
             0
         }
         WM_KEYDOWN | WM_SYSKEYDOWN => {
@@ -384,9 +404,9 @@ pub fn run(open_editor: bool) {
 
 impl App {
     fn make_surf(&mut self, desk: bool) -> Surf {
-        let a = self.plat.area;
-        let (pw, ph) = ((a.right - a.left).max(1) as u32, (a.bottom - a.top).max(1) as u32);
-        let (x, y) = if self.plat.offscreen { (-32000 + a.left, -32000 + a.top) } else { (a.left, a.top) };
+        let (x, y, aw, ah) = self.plat.full();
+        // the desktop window gets its real size with the first frame (see `present`)
+        let (pw, ph) = if desk { (1, 1) } else { (aw, ah) };
         let mut ex = WS_EX_LAYERED | WS_EX_TOOLWINDOW;
         if desk || self.plat.offscreen {
             ex |= WS_EX_NOACTIVATE;
@@ -430,8 +450,8 @@ impl App {
         Surf {
             canvas,
             hwnd,
-            w: (pw as f32 / scale).round() as u32,
-            h: (ph as f32 / scale).round() as u32,
+            w: (aw as f32 / scale).round() as u32,
+            h: (ah as f32 / scale).round() as u32,
             scale,
             frame_pending: None,
             x,
@@ -442,30 +462,18 @@ impl App {
         }
     }
 
-    /// Re-reads the work area and DPI and resizes both windows to match.
+    /// Re-reads the work area and DPI; the next frame moves and resizes the windows to match.
     fn fit_surfaces(&mut self) {
         self.plat.area = work_area();
         if let Some(d) = &self.desk {
             self.plat.dpi = unsafe { GetDpiForWindow(d.hwnd) }.max(96);
         }
-        let a = self.plat.area;
-        let (pw, ph) = ((a.right - a.left).max(1) as u32, (a.bottom - a.top).max(1) as u32);
-        let (x, y) = if self.plat.offscreen { (-32000 + a.left, -32000 + a.top) } else { (a.left, a.top) };
+        let (_, _, pw, ph) = self.plat.full();
         let scale = self.plat.dpi as f32 / 96.0;
         for s in [self.desk.as_mut(), self.over.as_mut()].into_iter().flatten() {
             s.scale = scale;
             s.w = (pw as f32 / scale).round() as u32;
             s.h = (ph as f32 / scale).round() as u32;
-            if s.pw != pw || s.ph != ph || s.x != x || s.y != y {
-                s.pw = pw;
-                s.ph = ph;
-                s.x = x;
-                s.y = y;
-                unsafe { SetWindowPos(s.hwnd, std::ptr::null_mut(), x, y, pw as i32, ph as i32, SWP_NOZORDER | SWP_NOACTIVATE) };
-                if let Some(c) = s.canvas.as_mut() {
-                    self.gpu.resize(c, pw, ph);
-                }
-            }
         }
         self.desk_dirty = true;
         self.over_dirty = true;
@@ -485,6 +493,8 @@ impl App {
     fn apply_events(&mut self) {
         loop {
             let Some(e) = EVENTS.with(|q| q.borrow_mut().pop_front()) else { break };
+            let (ox, oy, _, _) = self.plat.full();
+            let (ox, oy) = (ox as f32, oy as f32);
             let sc = |app: &App, h: HWND| -> (Which, f32) {
                 let w = app.which_hwnd(h);
                 let s = match w {
@@ -500,7 +510,7 @@ impl App {
                     if w == Which::None {
                         continue;
                     }
-                    let (x, y) = (x / s, y / s);
+                    let (x, y) = ((x - ox) / s, (y - oy) / s);
                     if self.ptr_on != w {
                         self.ptr_on = w;
                         self.cursor = None;
@@ -516,19 +526,19 @@ impl App {
                 Ev::Press(h, b, x, y) => {
                     let (w, s) = sc(self, h);
                     if w != Which::None {
-                        self.on_press(w, b, x / s, y / s);
+                        self.on_press(w, b, (x - ox) / s, (y - oy) / s);
                     }
                 }
                 Ev::Release(h, b, x, y) => {
                     let (w, s) = sc(self, h);
                     if w != Which::None {
-                        self.on_release(w, b, x / s, y / s);
+                        self.on_release(w, b, (x - ox) / s, (y - oy) / s);
                     }
                 }
                 Ev::Scroll(h, x, y, dy) => {
                     let (w, s) = sc(self, h);
                     if w != Which::None {
-                        self.on_scroll(w, x / s, y / s, 0.0, dy);
+                        self.on_scroll(w, (x - ox) / s, (y - oy) / s, 0.0, dy);
                     }
                 }
                 Ev::Key(k, t) => self.on_key(k, t),
@@ -627,18 +637,42 @@ impl App {
         self.desk_dirty = true;
     }
 
+    /// Where the desktop window goes: around the widgets and their shadows. While one is being
+    /// dragged it covers everything, so it does not have to be reallocated on every move.
+    fn desk_rect(&self) -> (i32, i32, u32, u32) {
+        let (x, y, w, h) = self.plat.full();
+        if self.drag.is_some() {
+            return (x, y, w, h);
+        }
+        if matches!(self.mode, Mode::Edit) || self.cfg.widgets.is_empty() {
+            return (x, y, 1, 1);
+        }
+        const MARGIN: f32 = 32.0;
+        let k = self.plat.dpi.max(96) as f32 / 96.0;
+        let (mut x0, mut y0, mut x1, mut y1) = (f32::MAX, f32::MAX, f32::MIN, f32::MIN);
+        for r in self.cfg.widgets.iter().map(|c| self.wrect(c)) {
+            (x0, y0) = (x0.min(r.x - MARGIN), y0.min(r.y - MARGIN));
+            (x1, y1) = (x1.max(r.right() + MARGIN), y1.max(r.bottom() + MARGIN));
+        }
+        let cl = |v: f32, max: u32| (v * k).clamp(0.0, max as f32);
+        let (l, t) = (cl(x0, w).floor() as i32, cl(y0, h).floor() as i32);
+        let (r, b) = (cl(x1, w).ceil() as i32, cl(y1, h).ceil() as i32);
+        (x + l, y + t, (r - l).max(1) as u32, (b - t).max(1) as u32)
+    }
+
     /// Renders off-screen and pushes the pixels to the layered window.
     pub fn present(&mut self, which: Which, p: &mut Painter) {
+        let (fx, fy, fw, fh) = self.plat.full();
+        let (x, y, w, h) = if which == Which::Desk { self.desk_rect() } else { (fx, fy, fw, fh) };
         let surf = match which {
             Which::Desk => self.desk.as_mut(),
             _ => self.over.as_mut(),
         };
         let Some(s) = surf else { return };
         let Some(c) = s.canvas.as_mut() else { return };
-        self.gpu.render(c, p);
-        if c.pixels.len() != (s.pw * s.ph * 4) as usize {
-            return;
-        }
+        self.gpu.resize(c, w, h);
+        (s.x, s.y, s.pw, s.ph) = (x, y, w, h);
+        c.origin = ((x - fx) as f32, (y - fy) as f32);
         unsafe {
             let screen = GetDC(std::ptr::null_mut());
             if s.dib.as_ref().map(|d| d.w != s.pw || d.h != s.ph).unwrap_or(true) {
@@ -670,7 +704,7 @@ impl App {
                 s.dib = Some(Dib { dc, bmp, old, bits: bits as *mut u8, w: s.pw, h: s.ph });
             }
             let d = s.dib.as_ref().unwrap();
-            std::ptr::copy_nonoverlapping(c.pixels.as_ptr(), d.bits, c.pixels.len());
+            self.gpu.render(c, p, Some(std::slice::from_raw_parts_mut(d.bits, (d.w * d.h * 4) as usize)));
             let blend = BLENDFUNCTION { BlendOp: AC_SRC_OVER as u8, BlendFlags: 0, SourceConstantAlpha: 255, AlphaFormat: AC_SRC_ALPHA as u8 };
             let pos = POINT { x: s.x, y: s.y };
             let size = SIZE { cx: s.pw as i32, cy: s.ph as i32 };
@@ -738,26 +772,23 @@ impl App {
             _ => self.over.as_ref(),
         }
         .ok_or("no hay superficie")?;
-        let c = s.canvas.as_ref().ok_or("sin lienzo")?;
-        let (w, h) = (s.pw, s.ph);
-        if c.pixels.len() != (w * h * 4) as usize {
+        if s.dib.is_none() {
             return Err("todavía no hay fotograma".into());
         }
+        let (fx, fy, w, h) = self.plat.full();
         let mut bg = wallpaper_image(w, h, &self.plat).unwrap_or_else(|| image::RgbaImage::from_pixel(w, h, image::Rgba([90, 110, 140, 255])));
-        // the desktop window lies over the wallpaper; the overlay also over the desktop widgets
-        let mut layers = Vec::new();
-        if which == Which::Over {
-            if let Some(dc) = self.desk.as_ref().and_then(|d| d.canvas.as_ref()) {
-                layers.push(&dc.pixels);
-            }
-        }
-        layers.push(&c.pixels);
-        for px in layers {
-            if px.len() != (w * h * 4) as usize {
-                continue;
-            }
-            for (i, o) in bg.pixels_mut().enumerate() {
-                let b = &px[i * 4..i * 4 + 4];
+        // what each window really shows, where it is: the desktop one lies over the wallpaper,
+        // the overlay also over the desktop widgets
+        let desk = self.desk.as_ref().filter(|_| which == Which::Over);
+        for s in desk.into_iter().chain([s]) {
+            let Some(d) = &s.dib else { continue };
+            let px = unsafe { std::slice::from_raw_parts(d.bits, (d.w * d.h * 4) as usize) };
+            for (i, b) in px.chunks_exact(4).enumerate() {
+                let (x, y) = (s.x - fx + (i as u32 % d.w) as i32, s.y - fy + (i as u32 / d.w) as i32);
+                if x < 0 || y < 0 || x >= w as i32 || y >= h as i32 {
+                    continue;
+                }
+                let o = bg.get_pixel_mut(x as u32, y as u32);
                 let a = b[3] as f32 / 255.0;
                 for (k, src) in [b[2], b[1], b[0]].iter().enumerate() {
                     o[k] = (*src as f32 + o[k] as f32 * (1.0 - a)).round().min(255.0) as u8;

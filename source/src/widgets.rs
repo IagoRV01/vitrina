@@ -83,7 +83,7 @@ pub fn desc(k: Kind) -> &'static str {
         Kind::Recordatorios => "Marca tareas pendientes directamente en el escritorio.",
         Kind::Musica => "Controla lo que suena en cualquier reproductor.",
         Kind::Fotos => "Recuerdos de tu carpeta de imágenes, uno nuevo cada hora.",
-        Kind::Ia => "Cuánto te queda de Claude, Codex y Antigravity: límite de 5 horas y semanal.",
+        Kind::Ia => "Cuánto te queda de Claude, Codex, Antigravity y tus cuentas de T3 Code: 5 horas y semana.",
     }
 }
 
@@ -921,7 +921,8 @@ fn ai_color(id: &str, cx: &Ctx) -> Col {
                 rgb(0x1C1C1E)
             }
         }
-        _ => rgb(0x4285F4),
+        "antigravity" => rgb(0x4285F4),
+        _ => rgb(0x8E8E93),
     }
 }
 
@@ -929,8 +930,7 @@ fn ai_color(id: &str, cx: &Ctx) -> Col {
 fn ai_badge(p: &mut Painter, id: &str, x: f32, y: f32, s: f32, cx: &Ctx) {
     let r = Rect::new(x, y, s, s);
     // the real app icon when it could be loaded (from the installed app or its website)
-    let img = crate::ai::icon_id(id, cx.th.dark);
-    if cx.imgs.contains_key(&img) {
+    if let Some(img) = crate::ai::icon_id(id, cx.th.dark).filter(|i| cx.imgs.contains_key(i)) {
         p.image(img, r, s * 0.24, [0.0, 0.0, 1.0, 1.0], 1.0);
         p.stroke(r, s * 0.24, 0.6, alpha(cx.th.text, 0.1));
         return;
@@ -953,10 +953,16 @@ fn ai_badge(p: &mut Painter, id: &str, x: f32, y: f32, s: f32, cx: &Ctx) {
             p.line(x + s * 0.42, y + s * 0.5, x + s * 0.24, y + s * 0.68, s * 0.09, fg);
             p.line(x + s * 0.52, y + s * 0.7, x + s * 0.76, y + s * 0.7, s * 0.09, fg);
         }
-        _ => {
+        "antigravity" => {
             p.rrect_v(r, s * 0.26, rgb(0x5B9BFF), rgb(0x2F6FE0));
             p.line(x + s * 0.26, y + s * 0.66, x + s * 0.5, y + s * 0.3, s * 0.1, WHITE);
             p.line(x + s * 0.5, y + s * 0.3, x + s * 0.74, y + s * 0.66, s * 0.1, WHITE);
+        }
+        // any other provider of T3 Code: its initial
+        _ => {
+            p.rrect(r, s * 0.26, rgb(0x636366));
+            let l: String = id.chars().take(1).flat_map(|c| c.to_uppercase()).collect();
+            p.text(cxx, cyy + s * 0.2, &l, s * 0.56, W::Semibold, WHITE, Align::Center);
         }
     }
 }
@@ -1007,7 +1013,95 @@ fn ai(p: &mut Painter, w: &WidgetCfg, r: Rect, cx: &Ctx) {
         w.map(|w| w.left(now))
     };
     let title_col = rgb(0xBF5AF2);
+    // percentage, time to the reset and bar of one limit
+    let cell = |p: &mut Painter, a: &crate::ai::AiApp, win: Option<&crate::ai::AiWin>, x: f32, y: f32, bw: f32, tight: bool| {
+        let v = win.filter(|_| a.updated > 0).map(|w| w.left(now));
+        let ty = if tight { 11.0 } else { 13.0 };
+        p.text(x, y + ty, &pct_txt(v), if tight { 12.0 } else { 13.0 }, W::Semibold, if a.found { cx.th.text } else { cx.th.text3 }, Align::Left);
+        p.text_fit(x + bw, y + ty, &reset_txt(win, now), 10.0, W::Medium, cx.th.text2, Align::Right, bw - 40.0);
+        let bar = if tight { Rect::new(x, y + 16.0, bw, 5.0) } else { Rect::new(x, y + 20.0, bw, 6.0) };
+        ai_bar(p, bar, v, ai_bar_col(&a.id, v.unwrap_or(1.0), cx), cx);
+    };
     match w.tam {
+        // more than three accounts (T3 Code): a 2×2 grid
+        Size::Pequeno if apps.len() > 3 => {
+            p.text(r.x + PAD, r.y + PAD + 10.0, "Límites de IA", 12.0, W::Semibold, title_col, Align::Left);
+            for (i, a) in apps.iter().enumerate().take(4) {
+                let x = r.x + r.w * if i % 2 == 0 { 0.28 } else { 0.72 };
+                let y = r.y + 54.0 + (i / 2) as f32 * 61.0;
+                let (f, wk) = (left(a, true), left(a, false));
+                ring(p, x, y, 18.0, 4.5, f.unwrap_or(0.0), ai_bar_col(&a.id, f.unwrap_or(1.0), cx), cx);
+                ring(p, x, y, 11.5, 3.0, wk.unwrap_or(0.0), alpha(ai_color(&a.id, cx), 0.55), cx);
+                ai_badge(p, &a.id, x - 7.0, y - 7.0, 14.0, cx);
+                let wtxt = wk.map(|v| format!(" · 7d {}", (v * 100.0).round())).unwrap_or_default();
+                p.text_fit(x, y + 32.0, &format!("{}{wtxt}", pct_txt(f)), 10.5, W::Semibold, cx.th.text, Align::Center, r.w * 0.46);
+            }
+        }
+        Size::Mediano if apps.len() > 3 => {
+            let (c1, c2, bw) = (r.x + 136.0, r.x + 250.0, 98.0);
+            p.text(r.x + PAD, r.y + PAD + 10.0, "Límites de IA", 13.0, W::Semibold, title_col, Align::Left);
+            p.text(c1, r.y + PAD + 10.0, "5 horas", 11.0, W::Semibold, cx.th.text2, Align::Left);
+            p.text(c2, r.y + PAD + 10.0, "Semana", 11.0, W::Semibold, cx.th.text2, Align::Left);
+            let lh = (r.h - 40.0 - 8.0) / 4.0;
+            for (i, a) in apps.iter().enumerate().take(4) {
+                let y0 = r.y + 40.0 + i as f32 * lh;
+                ai_badge(p, &a.id, r.x + PAD, y0 + 1.0, 20.0, cx);
+                p.text_fit(r.x + PAD + 27.0, y0 + 15.0, &a.name, 12.0, W::Semibold, cx.th.text, Align::Left, 90.0);
+                cell(p, a, a.five.as_ref(), c1, y0, bw, true);
+                cell(p, a, a.week.as_ref(), c2, y0, bw, true);
+            }
+        }
+        // one line per quota
+        Size::Grande if apps.len() > 3 || apps.iter().any(|a| !a.groups.is_empty()) => {
+            let (c1, c2, bw) = (r.x + 136.0, r.x + 250.0, 98.0);
+            p.text(r.x + PAD, r.y + PAD + 12.0, "Límites de IA", 13.0, W::Semibold, title_col, Align::Left);
+            p.text(c1, r.y + PAD + 12.0, "5 horas", 11.0, W::Semibold, cx.th.text2, Align::Left);
+            p.text(c2, r.y + PAD + 12.0, "Semana", 11.0, W::Semibold, cx.th.text2, Align::Left);
+            let n: usize = apps.iter().map(|a| a.groups.len().max(1)).sum();
+            let lh = ((r.h - 46.0 - 8.0) / n as f32).clamp(36.0, 58.0);
+            let mut y = r.y + 46.0;
+            for (i, a) in apps.iter().enumerate() {
+                let lines = a.groups.len().max(1);
+                if y + lines as f32 * lh > r.bottom() - 2.0 {
+                    break;
+                }
+                if i > 0 {
+                    p.rrect(Rect::new(r.x + PAD, y - 1.0, r.w - 2.0 * PAD, 1.0), 0.5, cx.th.sep);
+                }
+                // the contents of a line are 30 high
+                let dy = (lh - 30.0) * 0.5;
+                let tx = r.x + PAD + 32.0;
+                let age = crate::ai::fmt_age(now - a.updated);
+                ai_badge(p, &a.id, r.x + PAD, y + dy + 3.0, 24.0, cx);
+                p.text_fit(tx, y + dy + 13.0, &a.name, 13.0, W::Semibold, if a.found { cx.th.text } else { cx.th.text3 }, Align::Left, 84.0);
+                let sub = if a.updated == 0 {
+                    "Sin datos".to_string()
+                } else if let Some(g) = a.groups.first() {
+                    g.label.clone()
+                } else if a.plan.is_empty() {
+                    age.clone()
+                } else {
+                    format!("{} · {age}", a.plan)
+                };
+                p.text_fit(tx, y + dy + 27.0, &sub, 10.0, W::Medium, cx.th.text2, Align::Left, 86.0);
+                if a.groups.is_empty() {
+                    cell(p, a, a.five.as_ref(), c1, y + dy + 1.0, bw, false);
+                    cell(p, a, a.week.as_ref(), c2, y + dy + 1.0, bw, false);
+                }
+                for (k, g) in a.groups.iter().enumerate() {
+                    let yy = y + dy + k as f32 * lh;
+                    if k > 0 {
+                        p.text_fit(tx, yy + 13.0, &g.label, 10.0, W::Medium, cx.th.text2, Align::Left, 86.0);
+                        if k + 1 == a.groups.len() {
+                            p.text_fit(tx, yy + 27.0, &age, 10.0, W::Medium, cx.th.text2, Align::Left, 86.0);
+                        }
+                    }
+                    cell(p, a, g.five.as_ref(), c1, yy + 1.0, bw, false);
+                    cell(p, a, g.week.as_ref(), c2, yy + 1.0, bw, false);
+                }
+                y += lines as f32 * lh;
+            }
+        }
         Size::Pequeno => {
             p.text(r.x + PAD, r.y + PAD + 12.0, "Límites de IA", 13.0, W::Semibold, title_col, Align::Left);
             let cw = (r.w - 2.0 * PAD + 8.0) / 3.0;

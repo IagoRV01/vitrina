@@ -6,6 +6,7 @@
 //!   `rate_limits` Codex writes into its session logs.
 //! * Antigravity: the local language server announced in ~/.gemini/antigravity/daemon/hub_*.json
 //!   (RetrieveUserQuotaSummary, then GetUserStatus).
+//! * T3 Code: every account it is signed in to (see `t3.rs`), joined with the three above.
 //!
 //! Tokens are only read and sent to the service that issued them; nothing is ever written back
 //! to another app's files. The last good reading of each app is cached in the cache folder.
@@ -42,6 +43,14 @@ impl AiWin {
     }
 }
 
+/// A separate quota inside one subscription (Antigravity: Gemini / Claude and GPT).
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+pub struct AiGroup {
+    pub label: String,
+    pub five: Option<AiWin>,
+    pub week: Option<AiWin>,
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
 pub struct AiApp {
     pub id: String,
@@ -57,6 +66,11 @@ pub struct AiApp {
     /// short status line when something is off ("Abre Claude Code…")
     #[serde(default)]
     pub note: String,
+    /// fingerprint of the account, to recognise it in another source (empty = unknown)
+    #[serde(default)]
+    pub account: String,
+    #[serde(default)]
+    pub groups: Vec<AiGroup>,
 }
 
 pub const APPS: [(&str, &str); 3] = [("claude", "Claude"), ("codex", "Codex"), ("antigravity", "Antigravity")];
@@ -87,12 +101,22 @@ fn save_cache(v: &[AiApp]) {
     }
 }
 
-fn read_json(p: &Path) -> Option<Value> {
+/// Short, one-way id of an account.
+pub fn fingerprint(s: &str) -> String {
+    if s.is_empty() {
+        return String::new();
+    }
+    // FNV-1a: stable between runs, unlike the standard hasher's contract
+    let h = s.to_lowercase().bytes().fold(0xcbf2_9ce4_8422_2325u64, |h, b| (h ^ b as u64).wrapping_mul(0x0100_0000_01b3));
+    format!("{h:016x}")
+}
+
+pub fn read_json(p: &Path) -> Option<Value> {
     serde_json::from_str(&std::fs::read_to_string(p).ok()?).ok()
 }
 
 /// ISO-8601 or unix seconds/milliseconds → unix seconds.
-fn parse_time(v: &Value) -> Option<i64> {
+pub fn parse_time(v: &Value) -> Option<i64> {
     if let Some(s) = v.as_str() {
         if let Ok(t) = chrono::DateTime::parse_from_rfc3339(s) {
             return Some(t.timestamp());
@@ -120,7 +144,9 @@ pub fn ai_loop(tx: Tx, rx: mpsc::Receiver<()>) {
     }
     apps.retain(|a| APPS.iter().any(|(id, _)| *id == a.id));
     apps.sort_by_key(|a| APPS.iter().position(|(id, _)| *id == a.id));
-    let _ = tx.send(Msg::Ai(apps.clone()));
+    let mut t3_sig = crate::t3::signature();
+    let mut t3 = crate::t3::accounts(now());
+    let _ = tx.send(Msg::Ai(crate::t3::combine(&apps, t3.clone(), now())));
     // every app is re-read every 5 minutes, right away at start-up, on a manual refresh, and
     // (at most once a minute) when its files change: the app was opened, used or signed in
     const EVERY: Duration = Duration::from_secs(300);
@@ -152,7 +178,16 @@ pub fn ai_loop(tx: Tx, rx: mpsc::Receiver<()>) {
         }
         if changed {
             save_cache(&apps);
-            if tx.send(Msg::Ai(apps.clone())).is_err() {
+        }
+        // T3 writes its own readings while it is open: pick them up as soon as they land
+        let sig = crate::t3::signature();
+        if force || sig != t3_sig {
+            t3_sig = sig;
+            t3 = crate::t3::accounts(now());
+            changed = true;
+        }
+        if changed {
+            if tx.send(Msg::Ai(crate::t3::combine(&apps, t3.clone(), now()))).is_err() {
                 return;
             }
         }
@@ -277,6 +312,7 @@ fn claude(remote_due: bool, last: &mut Option<Instant>) -> Probe {
             match claude_api(token) {
                 Ok(mut a) => {
                     a.plan = plan_name(&plan);
+                    a.account = claude_account();
                     return Probe::Fresh(a);
                 }
                 Err(e) => {
@@ -293,6 +329,15 @@ fn claude(remote_due: bool, last: &mut Option<Instant>) -> Probe {
         None if creds.is_some() => Probe::Stale(why),
         None => Probe::Missing,
     }
+}
+
+/// Fingerprint of the organisation Claude Code is signed in to.
+fn claude_account() -> String {
+    let p = match std::env::var_os("CLAUDE_CONFIG_DIR") {
+        Some(d) => PathBuf::from(d).join(".claude.json"),
+        None => crate::util::home().join(".claude.json"),
+    };
+    read_json(&p).and_then(|v| v["oauthAccount"]["organizationUuid"].as_str().map(fingerprint)).unwrap_or_default()
 }
 
 fn plan_name(s: &str) -> String {
@@ -444,7 +489,8 @@ fn codex_home() -> PathBuf {
 fn codex(remote_due: bool, last: &mut Option<Instant>) -> Probe {
     let home = codex_home();
     let auth = read_json(&home.join("auth.json"));
-    let local = codex_sessions(&home);
+    // only when the service does not answer
+    let local = || codex_sessions(&home);
     let mut why = String::new();
     if let Some(a) = &auth {
         let token = a["tokens"]["access_token"].as_str().unwrap_or("");
@@ -452,20 +498,23 @@ fn codex(remote_due: bool, last: &mut Option<Instant>) -> Probe {
         if !token.is_empty() && remote_due {
             *last = Some(Instant::now());
             match codex_api(token, account) {
-                Ok(a) => return Probe::Fresh(a),
+                Ok(mut a) => {
+                    a.account = fingerprint(account);
+                    return Probe::Fresh(a);
+                }
                 Err(e) => {
                     log(&format!("Codex: {e}"));
                     why = if e.contains("401") { "Abre Codex para renovar la sesión".into() } else { "Sin conexión con ChatGPT".into() };
                 }
             }
         } else if !token.is_empty() {
-            return match local {
+            return match local() {
                 Some(l) => Probe::Fresh(l),
                 None => Probe::Stale(String::new()),
             };
         }
     }
-    match local {
+    match local() {
         Some(l) => Probe::Fresh(l),
         None if auth.is_some() || home.is_dir() => Probe::Stale(why),
         None => Probe::Missing,
@@ -524,6 +573,35 @@ fn split_windows(
     (five, week)
 }
 
+/// Last line of a file that contains `what`, reading backwards in blocks: session logs reach
+/// hundreds of MB, and the newest event is near the end. Gives up after 32 MB.
+fn last_line_with(f: &Path, what: &str) -> Option<String> {
+    use std::io::{Read, Seek, SeekFrom};
+    const BLOCK: u64 = 1 << 20;
+    let mut file = std::fs::File::open(f).ok()?;
+    let mut end = file.metadata().ok()?.len();
+    let stop = end.saturating_sub(32 * BLOCK);
+    // what has been read and is still an incomplete first line
+    let mut tail: Vec<u8> = Vec::new();
+    while end > stop {
+        let start = end.saturating_sub(BLOCK);
+        let mut buf = vec![0u8; (end - start) as usize];
+        file.seek(SeekFrom::Start(start)).ok()?;
+        file.read_exact(&mut buf).ok()?;
+        buf.append(&mut tail);
+        end = start;
+        // the first line may continue in the previous block
+        let first = if start == 0 { 0 } else { buf.iter().position(|b| *b == b'\n').map(|i| i + 1).unwrap_or(buf.len()) };
+        let hit = String::from_utf8_lossy(&buf[first..]).lines().rev().find(|l| l.contains(what)).map(|l| l.to_string());
+        if hit.is_some() {
+            return hit;
+        }
+        buf.truncate(first);
+        tail = buf;
+    }
+    None
+}
+
 /// Newest `rate_limits` event in the Codex session logs (sessions/YYYY/MM/DD/rollout-*.jsonl).
 fn codex_sessions(home: &Path) -> Option<AiApp> {
     let mut files: Vec<(std::time::SystemTime, PathBuf)> = Vec::new();
@@ -547,9 +625,8 @@ fn codex_sessions(home: &Path) -> Option<AiApp> {
     }
     files.sort();
     for (mtime, f) in files.iter().rev().take(4) {
-        let Ok(s) = std::fs::read_to_string(f) else { continue };
-        let Some(line) = s.lines().rev().find(|l| l.contains("\"rate_limits\"")) else { continue };
-        let Ok(v) = serde_json::from_str::<Value>(line) else { continue };
+        let Some(line) = last_line_with(f, "\"rate_limits\"") else { continue };
+        let Ok(v) = serde_json::from_str::<Value>(&line) else { continue };
         let rl = find_key(&v, "rate_limits")?;
         let ts = v["timestamp"]
             .as_str()
@@ -606,7 +683,7 @@ fn antigravity() -> Probe {
                 Ok(None) => {}
                 Err(e) => {
                     if !e.contains("onnection refused") && !e.contains("denegó") && !e.contains("10061") {
-                        log(&format!("Antigravity {base}: {e}"));
+                        log_once(format!("Antigravity {base}: {e}"));
                     }
                 }
             }
@@ -616,6 +693,19 @@ fn antigravity() -> Probe {
         Probe::Stale("Abre Antigravity para actualizar".into())
     } else {
         Probe::Missing
+    }
+}
+
+/// Logs a recurring failure only when it changes, so it does not fill the log.
+fn log_once(msg: String) {
+    static SEEN: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+    let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+    if !seen.contains(&msg) {
+        log(&msg);
+        if seen.len() >= 16 {
+            seen.remove(0);
+        }
+        seen.push(msg);
     }
 }
 
@@ -896,6 +986,23 @@ mod tests {
     }
 
     #[test]
+    fn tail_of_a_long_log() {
+        let p = std::env::temp_dir().join(format!("vitrina-test-{}.jsonl", std::process::id()));
+        let long = "x".repeat(700_000);
+        // the wanted line crosses a block boundary and is followed by others
+        std::fs::write(&p, format!("KEY primera\n{long}\nKEY última {long}\n{long}\nfin\n")).unwrap();
+        let got = last_line_with(&p, "KEY");
+        let none = last_line_with(&p, "NADA");
+        std::fs::write(&p, "KEY única").unwrap();
+        let one = last_line_with(&p, "KEY");
+        let _ = std::fs::remove_file(&p);
+        let got = got.unwrap();
+        assert!(got.starts_with("KEY última x") && got.ends_with('x') && got.len() > 700_000);
+        assert!(none.is_none());
+        assert_eq!(one.as_deref(), Some("KEY única"));
+    }
+
+    #[test]
     fn desktop_estimate() {
         let s = vec![(0, 0.0, 0.1), (3600, 0.1, 0.12), (7200, 0.2, 0.13)];
         let w = estimate(&s, |x| x.1, 0.2, 5 * 3600);
@@ -905,9 +1012,9 @@ mod tests {
 
 // ---------------------------------------------------------------- app icons
 /// Image id of an app's icon tile for the light (dark = false) or dark theme.
-pub fn icon_id(app: &str, dark: bool) -> u64 {
-    let k = APPS.iter().position(|(id, _)| *id == app).unwrap_or(0) as u64;
-    crate::data::IMG_AI + k * 2 + dark as u64
+pub fn icon_id(app: &str, dark: bool) -> Option<u64> {
+    let k = APPS.iter().position(|(id, _)| *id == app)? as u64;
+    Some(crate::data::IMG_AI + k * 2 + dark as u64)
 }
 
 /// Where each icon comes from: the app installed on this computer when it is there (its own
@@ -1066,7 +1173,8 @@ pub fn load_icons(tx: Tx) {
             Some((light, dark)) => {
                 for (img, d) in [(light, false), (dark, true)] {
                     let (w, h) = img.dimensions();
-                    let _ = tx.send(Msg::Image { id: icon_id(s.id, d), w, h, rgba: img.into_raw() });
+                    let Some(id) = icon_id(s.id, d) else { continue };
+                    let _ = tx.send(Msg::Image { id, w, h, rgba: img.into_raw() });
                 }
             }
             None => log(&format!("sin icono de {}: se dibuja uno genérico", s.id)),

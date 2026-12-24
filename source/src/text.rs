@@ -1,6 +1,97 @@
 //! Font loading (Inter, embedded), glyph atlas packing and text measuring.
-use fontdue::{Font, FontSettings};
 use std::collections::HashMap;
+
+/// One embedded font. Outlines are read from the file when a glyph is first drawn: parsing the
+/// ~3000 glyphs of all eight fonts up front took 85 MB of RAM.
+pub struct Font {
+    face: ttf_parser::Face<'static>,
+    /// 1 / units per em
+    em: f32,
+}
+
+/// Feeds an outline (font units, y up) to the rasterizer (pixels, y down).
+struct Pen {
+    r: ab_glyph_rasterizer::Rasterizer,
+    k: f32,
+    x: f32,
+    /// top of the bitmap in pixels above the baseline
+    top: f32,
+    at: ab_glyph_rasterizer::Point,
+    start: ab_glyph_rasterizer::Point,
+}
+
+impl Pen {
+    fn p(&self, x: f32, y: f32) -> ab_glyph_rasterizer::Point {
+        ab_glyph_rasterizer::point(x * self.k - self.x, self.top - y * self.k)
+    }
+}
+
+impl ttf_parser::OutlineBuilder for Pen {
+    fn move_to(&mut self, x: f32, y: f32) {
+        self.at = self.p(x, y);
+        self.start = self.at;
+    }
+    fn line_to(&mut self, x: f32, y: f32) {
+        let p = self.p(x, y);
+        self.r.draw_line(self.at, p);
+        self.at = p;
+    }
+    fn quad_to(&mut self, x1: f32, y1: f32, x: f32, y: f32) {
+        let (a, p) = (self.p(x1, y1), self.p(x, y));
+        self.r.draw_quad(self.at, a, p);
+        self.at = p;
+    }
+    fn curve_to(&mut self, x1: f32, y1: f32, x2: f32, y2: f32, x: f32, y: f32) {
+        let (a, b, p) = (self.p(x1, y1), self.p(x2, y2), self.p(x, y));
+        self.r.draw_cubic(self.at, a, b, p);
+        self.at = p;
+    }
+    fn close(&mut self) {
+        self.r.draw_line(self.at, self.start);
+        self.at = self.start;
+    }
+}
+
+/// Coverage bitmap of a glyph and where it goes: left edge and bottom edge (y up) in pixels.
+struct Bitmap {
+    w: u32,
+    h: u32,
+    xmin: f32,
+    ymin: f32,
+    data: Vec<u8>,
+}
+
+impl Font {
+    fn new(data: &'static [u8]) -> Font {
+        let face = ttf_parser::Face::parse(data, 0).expect("fuente embebida rota");
+        let em = 1.0 / face.units_per_em() as f32;
+        Font { face, em }
+    }
+    /// Glyph of a character; 0 (the "missing" box) when the font has none.
+    pub fn index(&self, c: char) -> u16 {
+        self.face.glyph_index(c).map(|g| g.0).unwrap_or(0)
+    }
+    pub fn advance(&self, gi: u16, px: f32) -> f32 {
+        self.face.glyph_hor_advance(ttf_parser::GlyphId(gi)).unwrap_or(0) as f32 * self.em * px
+    }
+    fn rasterize(&self, gi: u16, px: f32) -> Option<Bitmap> {
+        let id = ttf_parser::GlyphId(gi);
+        let b = self.face.glyph_bounding_box(id)?;
+        let k = self.em * px;
+        let (x0, y0) = ((b.x_min as f32 * k).floor(), (b.y_min as f32 * k).floor());
+        let (x1, y1) = ((b.x_max as f32 * k).ceil(), (b.y_max as f32 * k).ceil());
+        let (w, h) = ((x1 - x0) as usize, (y1 - y0) as usize);
+        if w == 0 || h == 0 {
+            return None;
+        }
+        let o = ab_glyph_rasterizer::point(0.0, 0.0);
+        let mut pen = Pen { r: ab_glyph_rasterizer::Rasterizer::new(w, h), k, x: x0, top: y1, at: o, start: o };
+        self.face.outline_glyph(id, &mut pen)?;
+        let mut data = vec![0u8; w * h];
+        pen.r.for_each_pixel(|i, a| data[i] = (a.min(1.0) * 255.0) as u8);
+        Some(Bitmap { w: w as u32, h: h as u32, xmin: x0, ymin: y0, data })
+    }
+}
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum W {
@@ -53,12 +144,7 @@ pub struct TextSys {
 
 impl TextSys {
     pub fn new() -> Self {
-        let fonts: Vec<Font> = FONT_DATA
-            .iter()
-            .map(|d| {
-                Font::from_bytes(*d, FontSettings { scale: 64.0, ..Default::default() }).expect("fuente embebida rota")
-            })
-            .collect();
+        let fonts: Vec<Font> = FONT_DATA.iter().map(|d| Font::new(d)).collect();
         let fonts = std::rc::Rc::new(fonts);
         TextSys { fonts, cache: HashMap::new(), sx: 1, sy: 1, sh: 0, uploads: Vec::new(), overflow: false }
     }
@@ -100,12 +186,11 @@ impl TextSys {
             return *g;
         }
         let size = key.2 as f32 / 4.0;
-        let (m, bmp) = self.fonts[font].rasterize_indexed(gi, size);
-        if m.width == 0 || m.height == 0 {
+        let Some(m) = self.fonts[font].rasterize(gi, size) else {
             self.cache.insert(key, None);
             return None;
-        }
-        let (w, h) = (m.width as u32, m.height as u32);
+        };
+        let (w, h) = (m.w, m.h);
         if self.sx + w + 1 >= ATLAS {
             self.sx = 1;
             self.sy += self.sh + 1;
@@ -118,14 +203,14 @@ impl TextSys {
         let (x, y) = (self.sx, self.sy);
         self.sx += w + 1;
         self.sh = self.sh.max(h);
-        self.uploads.push(Upload { x, y, w, h, data: bmp });
+        self.uploads.push(Upload { x, y, w, h, data: m.data });
         let a = ATLAS as f32;
         let g = Glyph {
             uv: [x as f32 / a, y as f32 / a, (x + w) as f32 / a, (y + h) as f32 / a],
             w: w as f32,
             h: h as f32,
-            xmin: m.xmin as f32,
-            ymin: m.ymin as f32,
+            xmin: m.xmin,
+            ymin: m.ymin,
         };
         self.cache.insert(key, Some(g));
         Some(g)
@@ -139,14 +224,8 @@ impl TextSys {
     pub fn measure_t(&self, s: &str, size: f32, w: W, tracking: f32) -> f32 {
         let f = &self.fonts[Self::pick(w, size)];
         let mut x = 0.0;
-        let mut prev: Option<u16> = None;
         for ch in s.chars() {
-            let gi = f.lookup_glyph_index(ch);
-            if let Some(p) = prev {
-                x += f.horizontal_kern_indexed(p, gi, size).unwrap_or(0.0);
-            }
-            x += f.metrics_indexed(gi, size).advance_width + tracking;
-            prev = Some(gi);
+            x += f.advance(f.index(ch), size) + tracking;
         }
         if !s.is_empty() {
             x -= tracking;
@@ -157,7 +236,7 @@ impl TextSys {
     /// Ascent (positive) of a font at a logical size.
     pub fn ascent(&self, size: f32, w: W) -> f32 {
         let f = &self.fonts[Self::pick(w, size)];
-        f.horizontal_line_metrics(size).map(|m| m.ascent).unwrap_or(size * 0.9)
+        f.face.ascender() as f32 * f.em * size
     }
 
     /// Height of capital letters at a size (Inter cap height = 0.727 em).
@@ -219,5 +298,36 @@ impl TextSys {
             }
         }
         lines
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Same metrics and (nearly) the same pixels as fontdue, which was used before.
+    #[test]
+    fn glyphs_match_reference() {
+        let t = TextSys::new();
+        for (fi, d) in FONT_DATA.iter().enumerate() {
+            let r = fontdue::Font::from_bytes(*d, fontdue::FontSettings { scale: 64.0, ..Default::default() }).unwrap();
+            for px in [10.0f32, 16.5, 21.0, 96.0] {
+                for ch in "AgQ%8ñÁé·—€жΩ ".chars() {
+                    let gi = t.fonts[fi].index(ch);
+                    assert_eq!(gi, r.lookup_glyph_index(ch));
+                    let (m, bmp) = r.rasterize_indexed(gi, px);
+                    assert!((t.fonts[fi].advance(gi, px) - m.advance_width).abs() < 0.01);
+                    let Some(b) = t.fonts[fi].rasterize(gi, px) else {
+                        assert_eq!(m.width * m.height, 0);
+                        continue;
+                    };
+                    assert_eq!((b.w as usize, b.h as usize, b.xmin as i32, b.ymin as i32), (m.width, m.height, m.xmin, m.ymin), "{ch} {px}");
+                    // fontdue flattens curves coarsely: straight stems match, round edges vary a little
+                    let mean = b.data.iter().zip(&bmp).map(|(a, b)| a.abs_diff(*b) as f32).sum::<f32>() / bmp.len() as f32;
+                    let max = b.data.iter().zip(&bmp).map(|(a, b)| a.abs_diff(*b)).max().unwrap();
+                    assert!(mean < 16.0 && max < 80, "{ch} {px}: {mean} {max}");
+                }
+            }
+        }
     }
 }
