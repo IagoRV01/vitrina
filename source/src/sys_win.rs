@@ -156,7 +156,7 @@ fn player_name(app_id: &str) -> String {
         "zunemusic" => "Reproductor multimedia".into(),
         "msedge" => "Microsoft Edge".into(),
         "chrome" => "Google Chrome".into(),
-        "firefox" => "Firefox".into(),
+        "firefox" | "308046b0af4a39cb" => "Firefox".into(),
         _ => s.to_string(),
     }
 }

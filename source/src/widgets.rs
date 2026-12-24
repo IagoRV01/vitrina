@@ -1,7 +1,7 @@
 //! The widgets themselves: layout and drawing in logical units (macOS proportions).
 use crate::config::{Config, Kind, Place, Size, WidgetCfg};
 use crate::data::{self, Data};
-use crate::draw::{Align, Painter};
+use crate::draw::{Align, Glass, Painter};
 use crate::gpu::ImgData;
 use crate::icons::{self, wx_icon, wx_of};
 use crate::text::W;
@@ -15,6 +15,10 @@ use std::path::PathBuf;
 pub const SMALL: f32 = 170.0;
 pub const GAP: f32 = 24.0;
 pub const RADIUS: f32 = 22.0;
+/// Corner of the glass cards (macOS Tahoe rounds widgets more, with continuous corners).
+pub const GLASS_RADIUS: f32 = 30.0;
+/// Drawn over solid white in the glass look: reads as cut out of it.
+const CUT: Col = [0.0, 0.0, 0.0, 0.62];
 const PAD: f32 = 16.0;
 
 pub fn dims(s: Size) -> (f32, f32) {
@@ -83,9 +87,10 @@ pub fn desc(k: Kind) -> &'static str {
     }
 }
 
-/// Cards drawn translucent in glass mode (the rest keep their own colourful background).
+/// Cards made of glass in glass mode (photos keep their picture and only get the rim).
 pub fn glass_card(k: Kind, s: Size) -> bool {
-    !matches!(k, Kind::Tiempo | Kind::Musica | Kind::Fotos) && !(k == Kind::Reloj && s == Size::Pequeno)
+    let _ = s;
+    k != Kind::Fotos
 }
 
 pub fn has_settings(k: Kind) -> bool {
@@ -99,7 +104,7 @@ pub struct Ctx<'a> {
     pub cfg: &'a Config,
     pub imgs: &'a HashMap<u64, ImgData>,
     pub glass: bool,
-    /// logical screen size when the blurred wallpaper image stands in for compositor blur
+    /// logical screen size when the wallpaper picture is loaded, so the glass can refract it
     pub wall: Option<(f32, f32)>,
 }
 
@@ -116,23 +121,43 @@ pub enum Act {
 
 // ---------------------------------------------------------------- common
 fn card(p: &mut Painter, r: Rect, cx: &Ctx, bg: Option<(Col, Col)>) {
+    if cx.glass {
+        glass_card_bg(p, r, cx);
+        return;
+    }
     p.shadow(Rect::new(r.x, r.y + 3.0, r.w, r.h), RADIUS, 10.0, alpha(cx.th.shadow, 0.9));
     match bg {
         Some((a, b)) => p.rrect_v(r, RADIUS, a, b),
-        None => {
-            let c = if cx.glass { cx.th.bg_glass } else { cx.th.bg };
-            if let (true, Some((sw, sh))) = (cx.glass, cx.wall) {
-                p.image(data::IMG_WALL, r, RADIUS, [r.x / sw, r.y / sh, r.right() / sw, r.bottom() / sh], 1.0);
-            }
-            p.rrect(r, RADIUS, c);
-        }
+        None => p.rrect(r, RADIUS, cx.th.bg),
     }
-    if cx.th.dark || cx.glass {
-        p.stroke(r, RADIUS, 1.0, rgba(0xFFFFFF, if cx.glass { 0.16 } else { 0.07 }));
+    if cx.th.dark {
+        p.stroke(r, RADIUS, 1.0, rgba(0xFFFFFF, 0.07));
     }
 }
 
+fn glass_card_bg(p: &mut Painter, r: Rect, cx: &Ctx) {
+    let dark = cx.th.dark as u32 as f32;
+    if cx.wall.is_some() {
+        p.shadow(Rect::new(r.x, r.y + 2.0, r.w, r.h), GLASS_RADIUS, 9.0, rgba(0, 0.13));
+    }
+    let g = Glass {
+        radius: GLASS_RADIUS,
+        back: cx.wall.map(|(w, h)| (data::IMG_WALL, w, h)),
+        blur: 15.0,
+        // without the wallpaper the compositor blurs, and the glass only shades it
+        tint: if cx.wall.is_some() { rgba(0, 0.0) } else { rgba(0x101012, 0.26 + 0.2 * dark) },
+        dark,
+    };
+    p.glass(r, &g);
+}
+
 pub fn draw(p: &mut Painter, w: &WidgetCfg, r: Rect, cx: &Ctx) {
+    let before = std::mem::replace(&mut p.mono, cx.glass);
+    draw_kind(p, w, r, cx);
+    p.mono = before;
+}
+
+fn draw_kind(p: &mut Painter, w: &WidgetCfg, r: Rect, cx: &Ctx) {
     match w.tipo {
         Kind::Reloj => clock(p, w, r, cx),
         Kind::Calendario => calendar(p, w, r, cx),
@@ -237,7 +262,9 @@ fn city_time(place: Option<&Place>, cx: &Ctx) -> CityTime {
 
 fn face(p: &mut Painter, cxp: f32, cyp: f32, rad: f32, t: &CityTime, label: Option<&str>, cx: &Ctx, full: bool) {
     let day = (6..18).contains(&t.h);
-    let (face_c, ink, ink2) = if day {
+    let (face_c, ink, ink2) = if cx.glass {
+        (if day { rgba(0xFFFFFF, 0.2) } else { rgba(0, 0.22) }, WHITE, rgba(0xFFFFFF, 0.45))
+    } else if day {
         (if full { rgb(0xFFFFFF) } else if cx.th.dark { rgb(0xEDEDF0) } else { rgb(0xF2F2F7) }, rgb(0x000000), rgba(0x3C3C43, 0.4))
     } else {
         (if full { rgb(0x111113) } else { rgb(0x000000) }, rgb(0xFFFFFF), rgba(0xEBEBF5, 0.36))
@@ -246,7 +273,7 @@ fn face(p: &mut Painter, cxp: f32, cyp: f32, rad: f32, t: &CityTime, label: Opti
         p.circle(cxp, cyp, rad, face_c);
         if !day && !cx.th.dark {
             // night face on a light card: no border needed
-        } else if !day {
+        } else if !day || cx.glass {
             p.circle_stroke(cxp, cyp, rad, 1.0, rgba(0xFFFFFF, 0.14));
         }
     }
@@ -297,7 +324,7 @@ fn face(p: &mut Painter, cxp: f32, cyp: f32, rad: f32, t: &CityTime, label: Opti
     let _ = t.sub;
     p.line(cxp - sx * rad * 0.18, cyp - sy * rad * 0.18, cxp + sx * rad * 0.9, cyp + sy * rad * 0.9, (1.6 * k).max(1.0), orange);
     p.circle(cxp, cyp, (2.8 * k).max(1.4), orange);
-    p.circle(cxp, cyp, (1.1 * k).max(0.6), face_c);
+    p.circle(cxp, cyp, (1.1 * k).max(0.6), if cx.glass { CUT } else { face_c });
 }
 
 fn short_code(name: &str) -> String {
@@ -310,7 +337,7 @@ fn clock(p: &mut Painter, w: &WidgetCfg, r: Rect, cx: &Ctx) {
         let day = (6..18).contains(&t.h);
         let bg = if day { rgb(0xFFFFFF) } else { rgb(0x111113) };
         card(p, r, cx, Some((bg, bg)));
-        if !day || cx.th.dark {
+        if !cx.glass && (!day || cx.th.dark) {
             p.stroke(r, RADIUS, 1.0, rgba(0xFFFFFF, 0.07));
         }
         face(p, r.cx(), r.cy(), r.w * 0.5 - 8.0, &t, Some(&short_code(&t.name)), cx, true);
@@ -432,7 +459,9 @@ fn month_grid(p: &mut Painter, r: Rect, cx: &Ctx, today: NaiveDate, big: bool) {
         if is_today {
             p.circle(x, y, (rh * 0.5).min(cw * 0.5) - 0.5, red);
         }
-        let c = if is_today {
+        let c = if is_today && cx.glass {
+            CUT
+        } else if is_today {
             WHITE
         } else if weekend {
             cx.th.text2
@@ -576,7 +605,7 @@ fn weather(p: &mut Painter, w: &WidgetCfg, r: Rect, cx: &Ctx) {
         let bx1 = r.right() - PAD - 40.0;
         p.text(bx0 - 10.0, cy + 5.0, &deg(d.2), 14.0, W::Semibold, w70, Align::Right);
         p.text(r.right() - PAD, cy + 5.0, &deg(d.3), 14.0, W::Semibold, white, Align::Right);
-        p.rrect(Rect::new(bx0, cy - 2.0, bx1 - bx0, 4.0), 2.0, rgba(0x000000, 0.18));
+        p.rrect(Rect::new(bx0, cy - 2.0, bx1 - bx0, 4.0), 2.0, if cx.glass { rgba(0xFFFFFF, 0.22) } else { rgba(0x000000, 0.18) });
         let span = (hi - lo).max(1.0);
         let a = bx0 + (d.2 - lo) / span * (bx1 - bx0);
         let b = bx0 + (d.3 - lo) / span * (bx1 - bx0);
@@ -706,8 +735,9 @@ fn notes(p: &mut Painter, w: &WidgetCfg, r: Rect, cx: &Ctx) {
     // header icon
     let ir = Rect::new(x, r.y + PAD - 1.0, 16.0, 16.0);
     p.rrect_v(ir, 4.0, rgb(0xFFE16A), rgb(0xFFC800));
-    p.rrect(Rect::new(ir.x + 3.0, ir.y + 6.0, 10.0, 1.4), 0.7, WHITE);
-    p.rrect(Rect::new(ir.x + 3.0, ir.y + 9.5, 10.0, 1.4), 0.7, WHITE);
+    let ic = if cx.glass { CUT } else { WHITE };
+    p.rrect(Rect::new(ir.x + 3.0, ir.y + 6.0, 10.0, 1.4), 0.7, ic);
+    p.rrect(Rect::new(ir.x + 3.0, ir.y + 9.5, 10.0, 1.4), 0.7, ic);
     p.text(x + 22.0, r.y + PAD + 12.0, "Notas", 13.0, W::Semibold, yellow, Align::Left);
     let notes = &cx.d.notes;
     let tw = r.w - 2.0 * PAD;
@@ -854,9 +884,13 @@ fn photos(p: &mut Painter, w: &WidgetCfg, r: Rect, cx: &Ctx) {
     let id = data::img_photo(w.id);
     let info = cx.d.photo_info.get(&w.id);
     if cx.imgs.contains_key(&id) && info.map(|s| !s.is_empty()).unwrap_or(false) {
-        p.shadow(Rect::new(r.x, r.y + 3.0, r.w, r.h), RADIUS, 10.0, alpha(cx.th.shadow, 0.9));
-        p.image(id, r, RADIUS, [0.0, 0.0, 1.0, 1.0], 1.0);
-        p.push_clip(r, RADIUS);
+        let rad = if cx.glass { GLASS_RADIUS - 3.0 } else { RADIUS };
+        p.shadow(Rect::new(r.x, r.y + 3.0, r.w, r.h), rad, 10.0, alpha(cx.th.shadow, 0.9));
+        p.image(id, r, rad, [0.0, 0.0, 1.0, 1.0], 1.0);
+        if cx.glass {
+            p.glass(r, &Glass { radius: GLASS_RADIUS, back: None, blur: 0.0, tint: rgba(0, 0.0), dark: 0.0 });
+        }
+        p.push_clip(r, rad);
         let gh = 70.0;
         p.rrect_v(Rect::new(r.x, r.bottom() - gh, r.w, gh), 0.0, rgba(0, 0.0), rgba(0, 0.45));
         p.pop_clip();
@@ -881,7 +915,7 @@ fn ai_color(id: &str, cx: &Ctx) -> Col {
     match id {
         "claude" => rgb(0xD97757),
         "codex" => {
-            if cx.th.dark {
+            if cx.th.dark || cx.glass {
                 rgb(0xE5E5EA)
             } else {
                 rgb(0x1C1C1E)

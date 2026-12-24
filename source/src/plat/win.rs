@@ -532,7 +532,11 @@ impl App {
                     }
                 }
                 Ev::Key(k, t) => self.on_key(k, t),
-                Ev::Display => self.fit_surfaces(),
+                Ev::Display => {
+                    self.fit_surfaces();
+                    self.plat.wall_sent = None;
+                    self.send_wallpaper();
+                }
                 Ev::Wallpaper => {
                     self.plat.wall_sent = None;
                     self.send_wallpaper();
@@ -564,6 +568,7 @@ impl App {
     pub fn plat_mode_changed(&mut self) {
         if matches!(self.mode, Mode::Normal) {
             self.over = None;
+            self.images.remove(&crate::data::IMG_SCREEN);
             return;
         }
         match &self.over {
@@ -573,6 +578,10 @@ impl App {
                 }
             }
             None => {
+                self.images.remove(&crate::data::IMG_SCREEN);
+                if self.cfg.vidrio && !self.plat.offscreen {
+                    self.grab_screen();
+                }
                 let s = self.make_surf(false);
                 self.over = Some(s);
             }
@@ -675,6 +684,53 @@ impl App {
         }
     }
 
+    /// Copies what is on screen now (kept in memory only) so the menu and gallery glass can
+    /// blur the windows under them: Windows offers no per-pixel compositor blur.
+    fn grab_screen(&mut self) {
+        use windows_sys::Win32::Graphics::Gdi::{SetStretchBltMode, StretchBlt, HALFTONE, SRCCOPY};
+        let a = self.plat.area;
+        let (aw, ah) = (a.right - a.left, a.bottom - a.top);
+        let k = 96.0 / self.plat.dpi.max(96) as f32;
+        let (w, h) = ((aw as f32 * k).max(8.0) as i32, (ah as f32 * k).max(8.0) as i32);
+        let mut px = vec![0u8; (w * h * 4) as usize];
+        let ok = unsafe {
+            let screen = GetDC(std::ptr::null_mut());
+            let dc = CreateCompatibleDC(screen);
+            let mut bmi: BITMAPINFO = std::mem::zeroed();
+            bmi.bmiHeader.biSize = std::mem::size_of::<BITMAPINFOHEADER>() as u32;
+            bmi.bmiHeader.biWidth = w;
+            bmi.bmiHeader.biHeight = -h;
+            bmi.bmiHeader.biPlanes = 1;
+            bmi.bmiHeader.biBitCount = 32;
+            bmi.bmiHeader.biCompression = BI_RGB;
+            let mut bits: *mut c_void = std::ptr::null_mut();
+            let bmp = CreateDIBSection(dc, &bmi, DIB_RGB_COLORS, &mut bits, std::ptr::null_mut(), 0);
+            let mut ok = false;
+            if !bmp.is_null() && !bits.is_null() {
+                let old = SelectObject(dc, bmp);
+                SetStretchBltMode(dc, HALFTONE as _);
+                ok = StretchBlt(dc, 0, 0, w, h, screen, a.left, a.top, aw, ah, SRCCOPY) != 0;
+                if ok {
+                    std::ptr::copy_nonoverlapping(bits as *const u8, px.as_mut_ptr(), px.len());
+                }
+                SelectObject(dc, old);
+                DeleteObject(bmp);
+            }
+            DeleteDC(dc);
+            ReleaseDC(std::ptr::null_mut(), screen);
+            ok
+        };
+        if !ok {
+            return;
+        }
+        for c in px.chunks_exact_mut(4) {
+            c.swap(0, 2);
+            c[3] = 255;
+        }
+        self.img_gen += 1;
+        self.images.insert(crate::data::IMG_SCREEN, crate::gpu::ImgData { w: w as u32, h: h as u32, rgba: px, gen: self.img_gen });
+    }
+
     /// `ctl shot desk|over FILE.png`: the last frame, composited over the wallpaper.
     pub fn shot(&mut self, which: Which, path: &str) -> Result<(), String> {
         let s = match which {
@@ -711,7 +767,7 @@ impl App {
         bg.save(path).map_err(|e| e.to_string())
     }
 
-    /// Decodes and blurs the wallpaper in the background; it arrives as image IMG_WALL.
+    /// Decodes the wallpaper in the background; it arrives as image IMG_WALL.
     fn send_wallpaper(&mut self) {
         let path = wallpaper_path();
         if self.plat.wall_sent.as_deref() == Some(path.as_str()) {
@@ -719,14 +775,12 @@ impl App {
         }
         self.plat.wall_sent = Some(path);
         let tx = self.tx.clone();
-        let (w, h) = (((self.plat.area.right - self.plat.area.left) / 6).max(8) as u32, ((self.plat.area.bottom - self.plat.area.top) / 6).max(8) as u32);
+        // one texel per logical pixel: the glass always blurs a little
+        let k = 96.0 / self.plat.dpi.max(96) as f32;
+        let (w, h) = (((self.plat.area.right - self.plat.area.left) as f32 * k).max(8.0) as u32, ((self.plat.area.bottom - self.plat.area.top) as f32 * k).max(8.0) as u32);
         let geo = WallGeo { area: self.plat.area };
         std::thread::spawn(move || {
             if let Some(img) = wallpaper_scaled(w, h, &geo) {
-                let mut img = img;
-                for _ in 0..3 {
-                    box_blur(&mut img, 5);
-                }
                 let _ = tx.send(Msg::Image { id: IMG_WALL, w: img.width(), h: img.height(), rgba: img.into_raw() });
             }
         });
@@ -738,6 +792,10 @@ struct WallGeo {
 }
 
 fn wallpaper_path() -> String {
+    // tests: try the glass on another picture without touching the user's desktop
+    if let Ok(p) = std::env::var("VITRINA_WALL") {
+        return p;
+    }
     let mut buf = [0u16; 520];
     unsafe { SystemParametersInfoW(SPI_GETDESKWALLPAPER, buf.len() as u32, buf.as_mut_ptr() as *mut c_void, 0) };
     let n = buf.iter().position(|c| *c == 0).unwrap_or(0);
@@ -778,48 +836,6 @@ fn wallpaper_image(w: u32, h: u32, plat: &Plat) -> Option<image::RgbaImage> {
 
 fn monitor_rect() -> RECT {
     unsafe { RECT { left: 0, top: 0, right: GetSystemMetrics(SM_CXSCREEN), bottom: GetSystemMetrics(SM_CYSCREEN) } }
-}
-
-fn box_blur(img: &mut image::RgbaImage, r: i32) {
-    let (w, h) = (img.width() as i32, img.height() as i32);
-    let src = img.clone();
-    let get = |x: i32, y: i32| src.get_pixel(x.clamp(0, w - 1) as u32, y.clamp(0, h - 1) as u32).0;
-    let mut tmp = image::RgbaImage::new(w as u32, h as u32);
-    for y in 0..h {
-        let mut acc = [0i32; 4];
-        for x in -r..=r {
-            let p = get(x, y);
-            for k in 0..4 {
-                acc[k] += p[k] as i32;
-            }
-        }
-        for x in 0..w {
-            let n = (2 * r + 1) as i32;
-            tmp.put_pixel(x as u32, y as u32, image::Rgba([(acc[0] / n) as u8, (acc[1] / n) as u8, (acc[2] / n) as u8, 255]));
-            let (a, b) = (get(x - r, y), get(x + r + 1, y));
-            for k in 0..4 {
-                acc[k] += b[k] as i32 - a[k] as i32;
-            }
-        }
-    }
-    let get2 = |x: i32, y: i32| tmp.get_pixel(x as u32, y.clamp(0, h - 1) as u32).0;
-    for x in 0..w {
-        let mut acc = [0i32; 4];
-        for y in -r..=r {
-            let p = get2(x, y);
-            for k in 0..4 {
-                acc[k] += p[k] as i32;
-            }
-        }
-        for y in 0..h {
-            let n = (2 * r + 1) as i32;
-            img.put_pixel(x as u32, y as u32, image::Rgba([(acc[0] / n) as u8, (acc[1] / n) as u8, (acc[2] / n) as u8, 255]));
-            let (a, b) = (get2(x, y - r), get2(x, y + r + 1));
-            for k in 0..4 {
-                acc[k] += b[k] as i32 - a[k] as i32;
-            }
-        }
-    }
 }
 
 // ---------------------------------------------------------------- small OS helpers

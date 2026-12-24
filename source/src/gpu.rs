@@ -136,12 +136,13 @@ impl Gpu {
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             mag_filter: wgpu::FilterMode::Linear,
             min_filter: wgpu::FilterMode::Linear,
+            mipmap_filter: wgpu::FilterMode::Linear,
             address_mode_u: wgpu::AddressMode::ClampToEdge,
             address_mode_v: wgpu::AddressMode::ClampToEdge,
             ..Default::default()
         });
         let mut gpu = Gpu {
-            dummy_bg: Self::make_img_bg(&device, &queue, &bgl1, 1, 1, &[255, 255, 255, 255]).1,
+            dummy_bg: Self::make_img_bg(&device, &queue, &bgl1, 1, 1, &[255, 255, 255, 255], false).1,
             instance,
             adapter,
             device,
@@ -165,12 +166,14 @@ impl Gpu {
         w: u32,
         h: u32,
         rgba: &[u8],
+        mips: bool,
     ) -> (wgpu::Texture, wgpu::BindGroup) {
+        let levels = if mips { 32 - w.max(h).leading_zeros() } else { 1 };
         let size = wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 };
         let tex = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("img"),
             size,
-            mip_level_count: 1,
+            mip_level_count: levels,
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
             format: wgpu::TextureFormat::Rgba8Unorm,
@@ -188,6 +191,31 @@ impl Gpu {
             wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(4 * w), rows_per_image: Some(h) },
             size,
         );
+        // each level is the 2x2 average of the previous one
+        let (mut pw, mut ph, mut prev) = (w, h, std::borrow::Cow::Borrowed(rgba));
+        for level in 1..levels {
+            let (nw, nh) = ((pw / 2).max(1), (ph / 2).max(1));
+            let mut out = vec![0u8; (nw * nh * 4) as usize];
+            for y in 0..nh {
+                for x in 0..nw {
+                    let (x0, y0) = (x * 2, y * 2);
+                    let (x1, y1) = ((x0 + 1).min(pw - 1), (y0 + 1).min(ph - 1));
+                    let at = |xx: u32, yy: u32| ((yy * pw + xx) * 4) as usize;
+                    let (a, b, c, d) = (at(x0, y0), at(x1, y0), at(x0, y1), at(x1, y1));
+                    let o = ((y * nw + x) * 4) as usize;
+                    for k in 0..4 {
+                        out[o + k] = ((prev[a + k] as u32 + prev[b + k] as u32 + prev[c + k] as u32 + prev[d + k] as u32 + 2) / 4) as u8;
+                    }
+                }
+            }
+            queue.write_texture(
+                wgpu::TexelCopyTextureInfo { texture: &tex, mip_level: level, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All },
+                &out,
+                wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(4 * nw), rows_per_image: Some(nh) },
+                wgpu::Extent3d { width: nw, height: nh, depth_or_array_layers: 1 },
+            );
+            (pw, ph, prev) = (nw, nh, std::borrow::Cow::Owned(out));
+        }
         let view = tex.create_view(&Default::default());
         let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("img_bg"),
@@ -394,7 +422,7 @@ impl Gpu {
         for (id, d) in store {
             let stale = self.images.get(id).map(|t| t.gen != d.gen).unwrap_or(true);
             if stale && d.w > 0 && d.h > 0 {
-                let (tex, bg) = Self::make_img_bg(&self.device, &self.queue, &self.bgl1, d.w, d.h, &d.rgba);
+                let (tex, bg) = Self::make_img_bg(&self.device, &self.queue, &self.bgl1, d.w, d.h, &d.rgba, matches!(*id, crate::data::IMG_WALL | crate::data::IMG_SCREEN));
                 self.images.insert(*id, ImgTex { gen: d.gen, _tex: tex, bg });
             }
         }

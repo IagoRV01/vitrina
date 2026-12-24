@@ -2,7 +2,7 @@
 use crate::app::*;
 use crate::config::{self, Kind, Place, Size, WidgetCfg, KINDS};
 use crate::data::{self, Msg, MusicCmd, PhotoReq};
-use crate::draw::{Align, Painter};
+use crate::draw::{Align, Glass, Painter};
 use crate::gpu::ImgData;
 use crate::icons;
 use crate::text::{TextSys, W};
@@ -68,9 +68,10 @@ impl App {
     }
 
     pub fn ctx(&self) -> Ctx<'_> {
-        // Windows has no compositor blur: glass cards show the blurred wallpaper behind them
-        let wall = if cfg!(windows) && self.cfg.vidrio && self.images.contains_key(&data::IMG_WALL) { Some(self.screen()) } else { None };
-        Ctx { now: Local::now(), th: &self.theme, d: &self.data, cfg: &self.cfg, imgs: &self.images, glass: self.cfg.vidrio, wall }
+        // the glass refracts the wallpaper itself, so it needs the picture
+        let wall = if self.cfg.vidrio && self.images.contains_key(&data::IMG_WALL) { Some(self.screen()) } else { None };
+        let th = if self.cfg.vidrio { Theme::glass_ref(self.theme.dark) } else { &self.theme };
+        Ctx { now: Local::now(), th, d: &self.data, cfg: &self.cfg, imgs: &self.images, glass: self.cfg.vidrio, wall }
     }
 
     fn tm(&self) -> &TextSys {
@@ -245,6 +246,9 @@ impl App {
             Msg::Image { id, w, h, rgba } => {
                 self.img_gen += 1;
                 self.images.insert(id, ImgData { w, h, rgba, gen: self.img_gen });
+                if id == data::IMG_WALL {
+                    self.region_dirty = true;
+                }
             }
             Msg::PhotoInfo(id, s) => {
                 self.data.photo_info.insert(id, s);
@@ -632,12 +636,28 @@ impl App {
         (r, rows)
     }
 
+    /// Background of a menu or panel: a solid sheet or, in glass mode, the frostier glass
+    /// macOS uses under text-heavy surfaces.
+    fn panel(&self, p: &mut Painter, r: Rect, radius: f32, solid: Col, edge: Col) {
+        if !self.cfg.vidrio {
+            p.rrect(r, radius, solid);
+            p.stroke(r, radius, 1.0, edge);
+            return;
+        }
+        let (sw, sh) = self.screen();
+        let id = if self.images.contains_key(&data::IMG_SCREEN) { data::IMG_SCREEN } else { data::IMG_WALL };
+        let back = (cfg!(windows) && self.images.contains_key(&id)).then_some((id, sw, sh));
+        let dark = self.theme.dark;
+        let a = if back.is_some() { 0.56 } else { 0.68 };
+        let tint = if dark { rgba(0x1C1C1F, a) } else { rgba(0xF8F8FB, a + 0.1) };
+        p.glass(r, &Glass { radius: radius * 1.25, back, blur: 26.0, tint, dark: if dark { 0.6 } else { 0.0 } });
+    }
+
     fn draw_menu(&self, p: &mut Painter, m: &MenuState) {
         let (r, rows) = self.menu_geom(m);
         let th = &self.theme;
         p.shadow(Rect::new(r.x, r.y + 6.0, r.w, r.h), 10.0, 18.0, rgba(0, if th.dark { 0.5 } else { 0.22 }));
-        p.rrect(r, 10.0, th.menu_bg);
-        p.stroke(r, 10.0, 1.0, if th.dark { rgba(0xFFFFFF, 0.12) } else { rgba(0, 0.1) });
+        self.panel(p, r, 10.0, th.menu_bg, if th.dark { rgba(0xFFFFFF, 0.12) } else { rgba(0, 0.1) });
         for (i, (it, rr)) in m.items.iter().zip(rows.iter()).enumerate() {
             if it.sep {
                 let y = rr.y - MENU_SEP_H * 0.5;
@@ -743,8 +763,7 @@ impl App {
         let th = &self.theme;
         let r = g.panel;
         p.shadow(Rect::new(r.x, r.y + 8.0, r.w, r.h), 18.0, 24.0, rgba(0, if th.dark { 0.55 } else { 0.25 }));
-        p.rrect(r, 18.0, th.menu_bg);
-        p.stroke(r, 18.0, 1.0, if th.dark { rgba(0xFFFFFF, 0.12) } else { rgba(0, 0.08) });
+        self.panel(p, r, 18.0, th.menu_bg, if th.dark { rgba(0xFFFFFF, 0.12) } else { rgba(0, 0.08) });
         let (title, sub) = match (w.tipo, w.tam) {
             (Kind::Tiempo, _) => ("Tiempo", "Ubicación"),
             (Kind::Reloj, Size::Pequeno) => ("Reloj", "Ciudad"),
@@ -858,8 +877,7 @@ impl App {
         let th = &self.theme;
         let r = g.panel;
         p.shadow(Rect::new(r.x, r.y + 10.0, r.w, r.h), 26.0, 30.0, rgba(0, if th.dark { 0.55 } else { 0.28 }));
-        p.rrect(r, 26.0, th.panel_bg);
-        p.stroke(r, 26.0, 1.0, if th.dark { rgba(0xFFFFFF, 0.12) } else { rgba(0xFFFFFF, 0.6) });
+        self.panel(p, r, 26.0, th.panel_bg, if th.dark { rgba(0xFFFFFF, 0.12) } else { rgba(0xFFFFFF, 0.6) });
         // search
         let s = g.search;
         p.rrect(s, 8.0, th.fill);
@@ -1048,6 +1066,26 @@ impl App {
             },
             None => false,
         }
+    }
+
+    /// Draws a surface off-screen: (width, height, BGRA premultiplied). For test captures that
+    /// must not disturb what is on the screen.
+    #[allow(dead_code)]
+    pub fn render_pixels(&mut self, which: Which) -> Option<(u32, u32, Vec<u8>)> {
+        let (w, h, scale) = self.surf_mut(which).map(|s| (s.w, s.h, s.scale))?;
+        let (pw, ph) = ((w as f32 * scale) as u32, (h as f32 * scale) as u32);
+        self.gpu.sync_images(&self.images);
+        let mut canvas = self.gpu.create_offscreen(pw, ph);
+        let mut text = self.text.take()?;
+        let mut p = Painter::new(&mut text, scale);
+        match which {
+            Which::Desk => self.draw_desk(&mut p),
+            _ => self.draw_over(&mut p),
+        }
+        self.gpu.render(&mut canvas, &mut p);
+        drop(p);
+        self.text = Some(text);
+        Some((pw, ph, canvas.pixels))
     }
 
     fn render(&mut self, which: Which) {

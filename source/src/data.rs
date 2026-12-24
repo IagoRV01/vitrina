@@ -10,9 +10,12 @@ use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 pub const IMG_ART: u64 = 1;
-/// Windows: the blurred desktop wallpaper behind glass widgets.
+/// The desktop wallpaper behind the widgets: what the glass refracts.
 #[allow(dead_code)]
 pub const IMG_WALL: u64 = 2;
+/// Windows: the screen as it was when the overlay (menu, gallery) opened.
+#[allow(dead_code)]
+pub const IMG_SCREEN: u64 = 3;
 /// AI app icons: IMG_AI + app index * 2 + (dark theme).
 pub const IMG_AI: u64 = 20;
 pub fn img_photo(widget: u64) -> u64 {

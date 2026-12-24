@@ -24,6 +24,18 @@ pub const K_TRI: f32 = 3.0;
 pub const K_GLYPH: f32 = 4.0;
 pub const K_IMAGE: f32 = 5.0;
 pub const K_CRESCENT: f32 = 6.0;
+pub const K_GLASS: f32 = 7.0;
+
+/// One piece of Liquid Glass (sizes in logical units).
+pub struct Glass {
+    pub radius: f32,
+    /// picture of what lies behind and its logical size; None = the compositor blurs it
+    pub back: Option<(u64, f32, f32)>,
+    pub blur: f32,
+    pub tint: Col,
+    /// 0 = clear, 1 = the darker variant used with the dark appearance
+    pub dark: f32,
+}
 
 #[derive(Clone, Copy, Debug)]
 pub struct Batch {
@@ -54,6 +66,11 @@ pub struct Painter<'a> {
     xf_stack: Vec<Xf>,
     clip: Option<([f32; 4], f32)>,
     clip_stack: Vec<Option<([f32; 4], f32)>>,
+    /// Pixels per logical unit of the whole surface, without nested transforms.
+    base: f32,
+    /// Glass look: every colour is drawn as white (only its opacity counts), like widgets in
+    /// Apple's clear appearance. Very dark colours stay dark: they are cut-outs and shades.
+    pub mono: bool,
 }
 
 impl<'a> Painter<'a> {
@@ -67,6 +84,8 @@ impl<'a> Painter<'a> {
             xf_stack: Vec::new(),
             clip: None,
             clip_stack: Vec::new(),
+            base: scale,
+            mono: false,
         }
     }
 
@@ -116,6 +135,15 @@ impl<'a> Painter<'a> {
         if let Some((c, r)) = self.clip {
             i.clip = c;
             i.p2[1] = r;
+        }
+        if self.mono && i.p2[0] != K_IMAGE && i.p2[0] != K_GLASS {
+            for c in [&mut i.col0, &mut i.col1] {
+                if 0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2] > 0.16 {
+                    c[0] = 1.0;
+                    c[1] = 1.0;
+                    c[2] = 1.0;
+                }
+            }
         }
         let n = self.insts.len() as u32;
         match self.batches.last_mut() {
@@ -272,6 +300,29 @@ impl<'a> Painter<'a> {
             None,
         );
     }
+    /// A slab of Liquid Glass: refracts, blurs and lights the backdrop (see shader.wgsl).
+    pub fn glass(&mut self, r: Rect, g: &Glass) {
+        let s = self.xf.s;
+        let short = r.w.min(r.h);
+        let bezel = 20.0f32.min(short * 0.22);
+        let uv = match g.back {
+            Some((_, w, h)) => [1.0 / (w * self.base), 1.0 / (h * self.base), 0.0, 0.0],
+            None => [0.0; 4],
+        };
+        self.push(
+            Inst {
+                rect: self.tr(r),
+                col0: g.tint,
+                uv,
+                p0: [g.radius * s, bezel * s, bezel * 1.5 * s, g.blur * s],
+                p1: [1.25, g.back.is_some() as u32 as f32, g.dark, s],
+                p2: [K_GLASS, 0.0, 0.0, 0.0],
+                ..Default::default()
+            },
+            g.back.map(|b| b.0),
+        );
+    }
+
     /// Draws an uploaded image into `r` with rounded corners; uv selects the source part.
     pub fn image(&mut self, id: u64, r: Rect, radius: f32, uv: [f32; 4], a: f32) {
         let s = self.xf.s;
@@ -323,6 +374,21 @@ impl<'a> Painter<'a> {
             if let Some(g) = self.text.glyph(fi, gi, px) {
                 let gx = (pen + g.xmin).round();
                 let gy = by - g.ymin - g.h;
+                // on glass, a faint soft shade under white text keeps it readable on pale pictures
+                if self.mono && c[0] > 0.3 {
+                    for (dy, sh) in [(0.6, 0.16), (1.5, 0.07)] {
+                        self.push(
+                            Inst {
+                                rect: [gx, gy + dy * sc, g.w, g.h],
+                                col0: [0.0, 0.0, 0.0, sh * c[3]],
+                                uv: g.uv,
+                                p2: [K_GLYPH, 0.0, 0.0, 0.0],
+                                ..Default::default()
+                            },
+                            None,
+                        );
+                    }
+                }
                 self.push(
                     Inst {
                         rect: [gx, gy, g.w, g.h],

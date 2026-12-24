@@ -18,6 +18,8 @@ mod text;
 mod theme;
 mod ui;
 mod util;
+#[cfg(target_os = "linux")]
+mod wallpaper;
 mod widgets;
 
 const HELP: &str = "Vitrina — widgets de escritorio estilo macOS

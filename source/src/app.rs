@@ -244,14 +244,15 @@ impl App {
 
     /// Rects (and corner radii) that get the frosted-glass look on the desktop layer.
     pub fn glass_rects(&self) -> Vec<(crate::util::Rect, f32)> {
-        if !self.cfg.vidrio || matches!(self.mode, Mode::Edit) {
+        // with the wallpaper loaded the glass is drawn by us and needs no compositor blur
+        if !self.cfg.vidrio || matches!(self.mode, Mode::Edit) || self.images.contains_key(&data::IMG_WALL) {
             return Vec::new();
         }
         self.cfg
             .widgets
             .iter()
             .filter(|w| crate::widgets::glass_card(w.tipo, w.tam))
-            .map(|w| (self.wrect(w), crate::widgets::RADIUS))
+            .map(|w| (self.wrect(w), crate::widgets::GLASS_RADIUS - 4.0))
             .collect()
     }
 

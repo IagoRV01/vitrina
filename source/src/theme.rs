@@ -69,6 +69,34 @@ impl Theme {
         }
     }
 
+    /// Content colours on Liquid Glass: white in several opacities, whatever the appearance
+    /// (`dark` only darkens the glass itself).
+    pub fn glass(dark: bool) -> Theme {
+        let w = |a: f32| rgba(0xFFFFFF, a);
+        Theme {
+            dark,
+            fill: w(0.14),
+            text: w(1.0),
+            text2: w(0.74),
+            text3: w(0.52),
+            sep: w(0.2),
+            blue: w(1.0),
+            red: w(1.0),
+            orange: w(1.0),
+            yellow: w(1.0),
+            green: w(1.0),
+            purple: w(1.0),
+            teal: w(1.0),
+            ..Theme::dark()
+        }
+    }
+
+    pub fn glass_ref(dark: bool) -> &'static Theme {
+        use std::sync::OnceLock;
+        static T: [OnceLock<Theme>; 2] = [OnceLock::new(), OnceLock::new()];
+        T[dark as usize].get_or_init(|| Theme::glass(dark))
+    }
+
     pub fn resolve(mode: &str) -> Theme {
         match mode {
             "claro" => Theme::light(),

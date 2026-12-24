@@ -61,6 +61,9 @@ pub struct Plat {
     pub blur_mgr: Option<org_kde_kwin_blur_manager::OrgKdeKwinBlurManager>,
     pub pointer: Option<ThemedPointer>,
     pub keyboard: Option<wl_keyboard::WlKeyboard>,
+    /// settings time stamp, picture and size of the wallpaper last sent to the glass
+    pub wall_stamp: Option<(Option<std::time::SystemTime>, bool, u32, u32)>,
+    pub wall_key: Option<(std::path::PathBuf, u32, u32, u32)>,
 }
 
 pub fn run(open_editor: bool) {
@@ -116,6 +119,8 @@ pub fn run(open_editor: bool) {
         blur_mgr,
         pointer: None,
         keyboard: None,
+        wall_stamp: None,
+        wall_key: None,
     };
     let mut app = App::new(plat, tx, open_editor);
     app.desk = Some(app.make_surf(Layer::Bottom, KeyboardInteractivity::None, "vitrina"));
@@ -231,6 +236,39 @@ impl App {
             self.desk_retry = None;
             self.desk = Some(self.make_surf(Layer::Bottom, KeyboardInteractivity::None, "vitrina"));
         }
+        if self.cfg.vidrio {
+            self.check_wallpaper();
+        }
+    }
+
+    /// Loads the wallpaper for the glass, again whenever the desktop settings change.
+    fn check_wallpaper(&mut self) {
+        let Some((w, h)) = self.desk.as_ref().map(|d| (d.w, d.h)).filter(|d| d.0 > 0) else { return };
+        let mt = std::fs::metadata(crate::wallpaper::plasma_config()).and_then(|m| m.modified()).ok();
+        let stamp = Some((mt, self.theme.dark, w, h));
+        if self.plat.wall_stamp == stamp {
+            return;
+        }
+        self.plat.wall_stamp = stamp;
+        let found = crate::wallpaper::find(self.theme.dark);
+        let key = found.map(|(p, f)| (p, f, w, h));
+        if key == self.plat.wall_key {
+            return;
+        }
+        self.plat.wall_key = key.clone();
+        let Some((path, fill, w, h)) = key else {
+            log("fondo de pantalla no legible: el vidrio usa el desenfoque del compositor");
+            self.images.remove(&crate::data::IMG_WALL);
+            self.region_dirty = true;
+            return;
+        };
+        let tx = self.tx.clone();
+        std::thread::spawn(move || match crate::wallpaper::render(&path, fill, w, h) {
+            Some(img) => {
+                let _ = tx.send(Msg::Image { id: crate::data::IMG_WALL, w: img.width(), h: img.height(), rgba: img.into_raw() });
+            }
+            None => log(&format!("no se pudo leer el fondo {}", path.display())),
+        });
     }
 
     /// `ctl layer top|bottom`: lift the widgets above the windows (for screenshots in tests).
@@ -242,8 +280,19 @@ impl App {
         self.desk_dirty = true;
     }
 
-    pub fn shot(&mut self, _which: Which, _path: &str) -> Result<(), String> {
-        Err("en Linux usa spectacle/grim para capturar".into())
+    /// `ctl shot desk|over FILE.png`: the surface drawn off-screen over the wallpaper.
+    pub fn shot(&mut self, which: Which, path: &str) -> Result<(), String> {
+        let (w, h, px) = self.render_pixels(which).ok_or("no hay superficie")?;
+        let mut out = crate::wallpaper::find(self.theme.dark)
+            .and_then(|(p, f)| crate::wallpaper::render(&p, f, w, h))
+            .unwrap_or_else(|| image::RgbaImage::from_pixel(w, h, image::Rgba([90, 110, 140, 255])));
+        for (o, b) in out.pixels_mut().zip(px.chunks_exact(4)) {
+            let k = 1.0 - b[3] as f32 / 255.0;
+            for (i, s) in [b[2], b[1], b[0]].iter().enumerate() {
+                o[i] = (*s as f32 + o[i] as f32 * k).round().min(255.0) as u8;
+            }
+        }
+        out.save(path).map_err(|e| e.to_string())
     }
 
     /// Hands a drawn frame to the compositor.

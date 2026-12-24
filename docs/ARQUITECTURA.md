@@ -90,6 +90,19 @@ con Windows 11 (4K al 150 %, dos RTX 5060 Ti, tema oscuro).
 `type TEXTO`, `key esc|enter|back`, `menu ID`, `settings ID`, `layer top|bottom`, `shot desk|over FICHERO`
 (solo Windows). Coordenadas lógicas.
 
+## Liquid Glass (0.3.0)
+- Material en `shader.wgsl` `glass()` (kind 7, `Painter::glass`): bisel convexo + Snell (n=1,5), dispersión
+  en el borde, desenfoque Vogel sobre mipmaps, tono que comprime el brillo y conserva el color, borde de
+  1 pt con luz arriba-izquierda y reflejo abajo-derecha. Valores medidos en fotos de prensa de Apple.
+- Refracta el fondo de pantalla (`IMG_WALL`, un texel por píxel lógico): `wallpaper.rs` en Linux (Plasma,
+  hyprpaper, swaybg), `wallpaper_scaled` en Windows. Sin fondo legible: desenfoque de KWin + tinte.
+- Contenido en blanco: `Theme::glass` + `Painter::mono` (los colores muy oscuros quedan como recorte, `CUT`).
+- Paneles (`App::panel`): en Windows difuminan una copia en memoria de la pantalla (`IMG_SCREEN`).
+- Pruebas: `VITRINA_WALL=imagen` cambia el fondo en Windows; `ctl shot` en Linux dibuja fuera de pantalla
+  (no molesta si hay un juego abierto).
+- Pendiente (24-12-2026): medir CPU en reposo en la BC-250, ver menú/galería allí, compilar la release de
+  Linux (`build_release_linux.sh`, usa la BC-250) y publicar v0.3.0.
+
 ## Cuidado
 - Rutas de Windows en Python: usar cadenas raw o el Edit tool (`'\4'` se convirtió en un carácter de control).
 - Ficheros .sh con LF (`.gitattributes`).
