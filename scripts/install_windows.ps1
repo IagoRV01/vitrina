@@ -3,7 +3,9 @@
 # copia aislada del registro, y lo que arrancan se cierra con ella.
 $exe = Join-Path $env:LOCALAPPDATA 'Programs\Vitrina\Vitrina.exe'
 $new = Join-Path $PSScriptRoot '..\target\windows\Vitrina.exe'
-Start-Process $new -ArgumentList '--instalar' -Wait
+# sin -Wait: esperaría también a la Vitrina que lanza el instalador, que abre la galería
+(Start-Process $new -ArgumentList '--instalar' -PassThru).WaitForExit()
+Start-Sleep 1
 & $exe ctl quit | Out-Null
 for ($i = 0; $i -lt 20 -and (Get-Process Vitrina -ErrorAction SilentlyContinue | Where-Object { $_.Path -eq $exe }); $i++) { Start-Sleep -Milliseconds 250 }
 $lnk = Join-Path $env:TEMP 'vitrina-arranque.lnk'
