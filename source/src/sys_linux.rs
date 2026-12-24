@@ -1,17 +1,18 @@
-//! Linux system sources: /proc + hwmon + DRM fdinfo stats, power_supply batteries, MPRIS music.
-use crate::data::{load_art, Batt, BattKind, Msg, Music, MusicCmd, Sys};
+//! Linux system sources: /proc and hwmon, power_supply batteries, MPRIS music. GPUs and drives:
+//! `hw_linux.rs`.
+use crate::data::{load_art, Batt, BattKind, Msg, Music, MusicCmd};
 use crate::plat::Tx;
 use crate::util::log;
 use std::collections::HashMap;
 use std::sync::mpsc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 // ---------------------------------------------------------------- system
 fn read(p: &str) -> Option<String> {
     std::fs::read_to_string(p).ok()
 }
 
-fn cpu_times() -> Option<(u64, u64)> {
+pub fn cpu_times() -> Option<(u64, u64)> {
     let s = read("/proc/stat")?;
     let l = s.lines().next()?;
     let v: Vec<u64> = l.split_whitespace().skip(1).filter_map(|x| x.parse().ok()).collect();
@@ -37,22 +38,11 @@ fn hwmon_temp(names: &[&str]) -> Option<f32> {
     None
 }
 
-fn gpu_busy() -> Option<f32> {
-    let rd = std::fs::read_dir("/sys/class/drm").ok()?;
-    let mut best: Option<f32> = None;
-    for e in rd.flatten() {
-        let name = e.file_name().to_string_lossy().to_string();
-        if !name.starts_with("card") || name.contains('-') {
-            continue;
-        }
-        if let Some(v) = std::fs::read_to_string(e.path().join("device/gpu_busy_percent")).ok().and_then(|s| s.trim().parse::<f32>().ok()) {
-            best = Some(best.map_or(v, |b: f32| b.max(v)));
-        }
-    }
-    best.map(|v| v / 100.0)
+pub fn cpu_temp() -> Option<f32> {
+    hwmon_temp(&["k10temp", "coretemp", "zenpower", "cpu_thermal", "soc_thermal"])
 }
 
-fn mem() -> (f32, f32) {
+pub fn mem() -> (f32, f32) {
     let s = read("/proc/meminfo").unwrap_or_default();
     let mut total = 0.0;
     let mut avail = 0.0;
@@ -115,104 +105,6 @@ pub fn batteries() -> Vec<Batt> {
     }
     out.sort_by_key(|b| (b.kind != BattKind::System, b.name.clone()));
     out
-}
-
-/// GPU busy time from the DRM fdinfo of every process (like nvtop), for GPUs
-/// whose gpu_busy_percent is not supported.
-struct FdGpu {
-    fds: Vec<std::path::PathBuf>,
-    scanned: Option<Instant>,
-    last: Option<(Instant, HashMap<String, u64>)>,
-}
-
-impl FdGpu {
-    fn scan(&mut self) {
-        self.fds.clear();
-        let Ok(rd) = std::fs::read_dir("/proc") else { return };
-        for e in rd.flatten() {
-            let name = e.file_name();
-            let Some(pid) = name.to_str().filter(|s| s.bytes().all(|b| b.is_ascii_digit())) else { continue };
-            let Ok(fds) = std::fs::read_dir(format!("/proc/{pid}/fd")) else { continue };
-            for f in fds.flatten() {
-                if let Ok(t) = std::fs::read_link(f.path()) {
-                    if t.to_string_lossy().starts_with("/dev/dri/") {
-                        self.fds.push(std::path::PathBuf::from(format!("/proc/{pid}/fdinfo/{}", f.file_name().to_string_lossy())));
-                    }
-                }
-            }
-        }
-        self.scanned = Some(Instant::now());
-    }
-
-    fn sample(&mut self) -> Option<f32> {
-        if self.scanned.map(|t| t.elapsed() > Duration::from_secs(10)).unwrap_or(true) {
-            self.scan();
-        }
-        let mut clients: HashMap<String, u64> = HashMap::new();
-        for p in &self.fds {
-            let Ok(s) = std::fs::read_to_string(p) else { continue };
-            let mut id = None;
-            let mut ns = None;
-            for l in s.lines() {
-                if let Some(v) = l.strip_prefix("drm-client-id:") {
-                    id = Some(v.trim().to_string());
-                } else if let Some(v) = l.strip_prefix("drm-engine-gfx:") {
-                    ns = v.trim().trim_end_matches("ns").trim().parse::<u64>().ok();
-                }
-            }
-            if let (Some(i), Some(n)) = (id, ns) {
-                clients.insert(i, n);
-            }
-        }
-        let now = Instant::now();
-        let out = match &self.last {
-            Some((t, prev)) => {
-                let dt = now.duration_since(*t).as_nanos() as f64;
-                let mut busy = 0u64;
-                for (k, v) in &clients {
-                    if let Some(p) = prev.get(k) {
-                        busy += v.saturating_sub(*p);
-                    }
-                }
-                if dt > 0.0 { Some((busy as f64 / dt).clamp(0.0, 1.0) as f32) } else { None }
-            }
-            None => None,
-        };
-        self.last = Some((now, clients));
-        out
-    }
-}
-
-pub fn sys_loop(tx: Tx) {
-    let mut prev = cpu_times();
-    let mut n = 0u64;
-    let mut fdgpu = FdGpu { fds: Vec::new(), scanned: None, last: None };
-    loop {
-        std::thread::sleep(Duration::from_secs(2));
-        let cur = cpu_times();
-        let cpu = match (prev, cur) {
-            (Some((i0, t0)), Some((i1, t1))) if t1 > t0 => 1.0 - (i1 - i0) as f32 / (t1 - t0) as f32,
-            _ => 0.0,
-        };
-        prev = cur;
-        let (used, total) = mem();
-        let s = Sys {
-            cpu: cpu.clamp(0.0, 1.0),
-            gpu: gpu_busy().or_else(|| fdgpu.sample()),
-            ram: if total > 0.0 { used / total } else { 0.0 },
-            ram_used: used,
-            ram_total: total,
-            temp: hwmon_temp(&["k10temp", "coretemp", "zenpower", "cpu_thermal"]),
-            gpu_temp: hwmon_temp(&["amdgpu"]),
-        };
-        if tx.send(Msg::Sys(s)).is_err() {
-            return;
-        }
-        if n % 5 == 0 {
-            let _ = tx.send(Msg::Batts(batteries()));
-        }
-        n += 1;
-    }
 }
 
 // ---------------------------------------------------------------- music (MPRIS)

@@ -1,6 +1,6 @@
 [package]
 name = "vitrina"
-version = "0.3.1"
+version = "0.3.2"
 edition = "2021"
 description = "Widgets de escritorio estilo macOS para Linux (Wayland layer-shell) y Windows, dibujados con wgpu"
 license = "MIT"
@@ -23,6 +23,7 @@ image = { version = "0.25", default-features = false, features = ["jpeg", "png",
 [dev-dependencies]
 # only to check that our glyphs match a reference rasterizer
 fontdue = "0.9"
+libloading = "0.8"
 
 [target.'cfg(target_os = "linux")'.dependencies]
 smithay-client-toolkit = "0.20"
@@ -31,11 +32,15 @@ wayland-backend = { version = "0.3", features = ["client_system"] }
 wayland-protocols-plasma = { version = "0.3", features = ["client"] }
 raw-window-handle = "0.6"
 zbus = "5"
+libc = "0.2"
+libloading = "0.8"
 
 [target.'cfg(windows)'.dependencies]
 iana-time-zone = "0.1"
 windows-sys = { version = "0.59", features = [
+    "Wdk_Graphics_Direct3D",
     "Win32_Foundation",
+    "Win32_System_Diagnostics_Debug",
     "Win32_Graphics_Gdi",
     "Win32_Graphics_Dwm",
     "Win32_System_LibraryLoader",

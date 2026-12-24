@@ -52,12 +52,135 @@ pub struct Weather {
 #[derive(Clone, Debug, Default)]
 pub struct Sys {
     pub cpu: f32,
-    pub gpu: Option<f32>,
+    pub cpu_name: String,
+    pub threads: usize,
+    /// every GPU of the computer, the main one first
+    pub gpus: Vec<Gpu>,
     pub ram: f32,
     pub ram_used: f32,
     pub ram_total: f32,
+    /// of the CPU, °C
     pub temp: Option<f32>,
-    pub gpu_temp: Option<f32>,
+    pub disks: Vec<Disk>,
+}
+
+/// Memory in GB.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Gpu {
+    pub name: String,
+    /// 0..1; None = the driver does not tell
+    pub load: Option<f32>,
+    pub temp: Option<f32>,
+    pub vram_used: f32,
+    pub vram_total: f32,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Disk {
+    pub name: String,
+    pub used: f32,
+    pub total: f32,
+}
+
+/// Reads the whole computer every 2 seconds. Nothing is assumed: GPUs and drives are looked for
+/// at start-up and again every 30 seconds.
+pub fn sys_loop(tx: Tx) {
+    use crate::{hw, sys};
+    let mut prev = sys::cpu_times();
+    let mut gpus = hw::Gpus::new();
+    let mut disks = Vec::new();
+    let cpu_name = short_name(&hw::cpu_name());
+    let threads = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(0);
+    let fake = std::env::var("VITRINA_HW").ok();
+    let mut listed = String::new();
+    for n in 0u64.. {
+        std::thread::sleep(Duration::from_secs(2));
+        let cur = sys::cpu_times();
+        let cpu = match (prev, cur) {
+            (Some((i0, t0)), Some((i1, t1))) if t1 > t0 => 1.0 - i1.saturating_sub(i0) as f32 / (t1 - t0) as f32,
+            _ => 0.0,
+        };
+        prev = cur;
+        if n % 15 == 0 {
+            if n > 0 {
+                gpus.rescan();
+            }
+            disks = hw::disks();
+        }
+        let (used, total) = sys::mem();
+        let mut s = Sys {
+            cpu: cpu.clamp(0.0, 1.0),
+            cpu_name: cpu_name.clone(),
+            threads,
+            gpus: gpus.sample(),
+            ram: if total > 0.0 { used / total } else { 0.0 },
+            ram_used: used,
+            ram_total: total,
+            temp: sys::cpu_temp(),
+            disks: disks.clone(),
+        };
+        let l = format!(
+            "GPU: {} · discos: {}",
+            s.gpus.iter().map(|g| format!("{} ({:.0} GB)", g.name, g.vram_total)).collect::<Vec<_>>().join(", "),
+            s.disks.iter().map(|d| d.name.as_str()).collect::<Vec<_>>().join(", ")
+        );
+        if l != listed {
+            log(&format!("equipo: {l}"));
+            listed = l;
+        }
+        for g in &mut s.gpus {
+            g.name = short_name(&g.name);
+        }
+        if let Some(f) = &fake {
+            fake_hw(&mut s, f);
+        }
+        if tx.send(Msg::Sys(s)).is_err() {
+            return;
+        }
+        if n % 5 == 0 {
+            let _ = tx.send(Msg::Batts(sys::batteries()));
+        }
+    }
+}
+
+/// "NVIDIA GeForce RTX 5060 Ti" → "RTX 5060 Ti", "AMD Ryzen 7 5800X3D 8-Core Processor" → "Ryzen 7 5800X3D".
+pub fn short_name(s: &str) -> String {
+    let mut s = s.replace("(R)", "").replace("(TM)", "").replace("(tm)", "");
+    if let Some(i) = s.find(" @ ") {
+        s.truncate(i);
+    }
+    let noise = |w: &&str| !matches!(*w, "NVIDIA" | "GeForce" | "AMD" | "Intel" | "CPU" | "Processor") && !w.ends_with("-Core");
+    let out = s.split_whitespace().filter(noise).collect::<Vec<_>>().join(" ");
+    if out.is_empty() { s.trim().to_string() } else { out }
+}
+
+/// Tests: `VITRINA_HW=gpus,disks` draws a made-up computer.
+fn fake_hw(s: &mut Sys, spec: &str) {
+    let mut n = spec.split(',').map(|v| v.parse::<usize>().unwrap_or(0));
+    let (g, d) = (n.next().unwrap_or(0), n.next().unwrap_or(0));
+    s.gpus = (0..g)
+        .map(|i| Gpu { name: format!("Radeon RX {}900", 9 - i % 9), load: Some(0.13 * (i + 1) as f32 % 1.0), temp: Some(40.0 + i as f32 * 3.0), vram_used: 3.0, vram_total: if i == 3 { 0.5 } else { 24.0 } })
+        .collect();
+    s.disks = (0..d).map(|i| Disk { name: if i == 0 { "Sistema".into() } else { format!("Disco {i}") }, used: 200.0 * (i + 1) as f32, total: 1862.0 }).collect();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn short_names() {
+        for (a, b) in [
+            ("NVIDIA GeForce RTX 5060 Ti", "RTX 5060 Ti"),
+            ("AMD Radeon RX 7800 XT", "Radeon RX 7800 XT"),
+            ("Intel(R) Arc(TM) A770 Graphics", "Arc A770 Graphics"),
+            ("AMD Ryzen 7 5800X3D 8-Core Processor", "Ryzen 7 5800X3D"),
+            ("Intel(R) Core(TM) i5-10400F CPU @ 2.90GHz", "Core i5-10400F"),
+            ("NVIDIA", "NVIDIA"),
+        ] {
+            assert_eq!(short_name(a), b);
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -153,7 +276,7 @@ pub fn start(tx: Tx) -> Workers {
     let t = tx.clone();
     std::thread::Builder::new().name("tiempo".into()).spawn(move || weather_loop(t, wrx)).ok();
     let t = tx.clone();
-    std::thread::Builder::new().name("sistema".into()).spawn(move || crate::sys::sys_loop(t)).ok();
+    std::thread::Builder::new().name("sistema".into()).spawn(move || sys_loop(t)).ok();
     let (mtx, mrx) = mpsc::channel::<MusicCmd>();
     let t = tx.clone();
     std::thread::Builder::new().name("musica".into()).spawn(move || crate::sys::music_loop(t, mrx)).ok();

@@ -4,7 +4,7 @@ Widgets de escritorio estilo macOS para **Linux (Wayland)** y **Windows 10/11**.
 propio renderizador 2D (SDF) y tipografía Inter embebida; sin toolkits de interfaz.
 
 Widgets: Reloj (ciudad y reloj mundial), Calendario, Tiempo (Open-Meteo), Monitor del sistema
-(CPU/GPU/RAM/temperatura), Baterías, Notas, Recordatorios, Música, Fotos y **Límites de IA**
+(CPU, todas las GPU, RAM, discos y temperaturas), Baterías, Notas, Recordatorios, Música, Fotos y **Límites de IA**
 (lo que te queda de Claude, Codex y Antigravity en la ventana de 5 horas y en la semanal, también de las
 cuentas que uses en T3 Code).
 

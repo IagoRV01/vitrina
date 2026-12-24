@@ -8,6 +8,12 @@ mod config;
 mod data;
 mod draw;
 mod gpu;
+#[cfg_attr(target_os = "linux", path = "hw_linux.rs")]
+#[cfg_attr(windows, path = "hw_win.rs")]
+mod hw;
+// its parsing is tested with made-up computers on any system
+#[cfg(all(test, not(target_os = "linux")))]
+mod hw_linux;
 mod icons;
 mod ipc;
 mod plat;

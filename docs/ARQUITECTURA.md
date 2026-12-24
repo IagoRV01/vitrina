@@ -75,9 +75,9 @@ con Windows 11 (4K al 150 %, dos RTX 5060 Ti, tema oscuro).
     (descifrarlo fue bloqueado como acceso no autorizado). `claude auth status` con la sesión caducada
     borra los tokens muertos: no ejecutarlo en máquinas del usuario.
 - `data.rs` hilos y tipos comunes: tiempo (Open-Meteo), fotos, carátulas, ficheros de texto.
-  `sys_linux.rs` (/proc, hwmon, fdinfo DRM, power_supply, MPRIS) y `sys_win.rs` (GetSystemTimes,
-  GlobalMemoryStatusEx, NVML cargada en tiempo de ejecución, GetSystemPowerStatus, sesiones multimedia
-  GSMTC con WinRT) se eligen con `#[path]` en `main.rs`.
+  `sys_linux.rs` (/proc, hwmon, power_supply, MPRIS) y `sys_win.rs` (GetSystemTimes, GlobalMemoryStatusEx,
+  GetSystemPowerStatus, sesiones multimedia GSMTC con WinRT) se eligen con `#[path]` en `main.rs`.
+- `hw_win.rs` / `hw_linux.rs` (módulo `hw`): todas las GPU y discos. Ver «Hardware».
 - `draw.rs`, `shader.wgsl`, `gpu.rs` (canvas de superficie en Wayland o fuera de pantalla con lectura en
   Windows; DX12/Vulkan en Windows), `text.rs`, `theme.rs` (KDE: kdeglobals; Windows: AppsUseLightTheme),
   `config.rs`, `ipc.rs` (Unix socket / TCP 127.0.0.1 con token en `%LOCALAPPDATA%\Vitrina\control.txt`),
@@ -97,6 +97,19 @@ con Windows 11 (4K al 150 %, dos RTX 5060 Ti, tema oscuro).
   / `account_id` de Codex) lo que lee `ai.rs` y lo de T3 y se queda con lo más reciente; varias entradas de
   T3 con el mismo inicio de sesión salen una vez; nombres repetidos se numeran. T3 solo refresca mientras
   está abierto: Vitrina mira sus ficheros cada 15 s. Antigravity tiene dos cupos (`groups`): Gemini y «3p».
+
+## Hardware (0.3.2): el monitor enseña lo que tenga cada equipo
+- `data::sys_loop` lee cada 2 s y vuelve a buscar GPU y discos cada 30 s. `Sys.gpus` y `Sys.disks` son listas;
+  no volver a resumirlas en «la GPU más ocupada». El registro escribe `equipo: GPU: … · discos: …`.
+- Windows: D3DKMT (lo que usa el Administrador de tareas), igual para NVIDIA, AMD e Intel. Se descartan los
+  adaptadores de software, indirectos y los que repiten dirección PCI (pantallas virtuales). No hay
+  temperatura de CPU: Windows no la da sin un controlador de kernel.
+- Linux: `/sys/class/drm/card*` con nodo `renderD*`; amdgpu por sysfs, el resto por fdinfo separado por
+  tarjeta, NVIDIA por NVML (libloading). Una GPU de portátil dormida no se despierta. Discos: `/proc/mounts`.
+- `widgets.rs` `gauges()` + `monitor()`: 2×2, 3×2 o 3×3 en pequeño; una o dos filas en mediano y grande.
+- Pruebas: `VITRINA_HW=gpus,discos` simula un equipo (p. ej. `4,3`); los tests de `hw_linux.rs` montan equipos
+  Linux inventados y corren también en Windows; `cargo test this_pc -- --nocapture` imprime el de verdad.
+  `scripts/check_linux.sh` comprueba desde Windows que la versión de Linux compila (no la ejecuta).
 
 ## Memoria (0.3.1): de ~690 a ~195 MB privados en Windows con 4 widgets
 - La ventana **desk** de Windows solo mide lo que ocupan los widgets (`desk_rect`; pantalla completa mientras
@@ -119,7 +132,8 @@ con Windows 11 (4K al 150 %, dos RTX 5060 Ti, tema oscuro).
 - Pruebas: `VITRINA_WALL=imagen` cambia el fondo en Windows; `ctl shot` en Linux dibuja fuera de pantalla
   (no molesta si hay un juego abierto).
 - Pendiente (24-12-2026): medir CPU en reposo en la BC-250, ver menú/galería allí, compilar la release de
-  Linux (`build_release_linux.sh`, usa la BC-250) y publicar. La 0.3.1 (T3 y memoria) no se ha compilado aún en Linux.
+  Linux (`build_release_linux.sh`, usa la BC-250) y publicar. Desde la 0.3.1 el código de Linux solo
+  se ha comprobado con `check_linux.sh`: falta ejecutarlo en un Linux real (GPU, VRAM y discos incluidos).
 
 ## Cuidado
 - Rutas de Windows en Python: usar cadenas raw o el Edit tool (`'\4'` se convirtió en un carácter de control).

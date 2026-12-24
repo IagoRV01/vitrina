@@ -61,7 +61,7 @@ pub fn variant_name(k: Kind, s: Size) -> &'static str {
         (Kind::Tiempo, Size::Pequeno) => "Pronóstico",
         (Kind::Tiempo, Size::Mediano) => "Por horas",
         (Kind::Tiempo, Size::Grande) => "Semana",
-        (Kind::Monitor, Size::Grande) => "Historial",
+        (Kind::Monitor, Size::Grande) => "Detalle",
         (Kind::Notas, Size::Grande) => "Todas las notas",
         (Kind::Recordatorios, Size::Grande) => "Lista",
         (Kind::Fotos, _) => "Destacadas",
@@ -77,7 +77,7 @@ pub fn desc(k: Kind) -> &'static str {
         Kind::Reloj => "Consulta la hora de tu ciudad o de cualquier lugar del mundo.",
         Kind::Calendario => "Mira la fecha de hoy, el mes y tus próximos eventos.",
         Kind::Tiempo => "Consulta el tiempo actual y el pronóstico de una ubicación.",
-        Kind::Monitor => "Uso de CPU, GPU, memoria y temperatura del equipo.",
+        Kind::Monitor => "CPU, todas tus GPU, memoria, discos y temperaturas.",
         Kind::Baterias => "Batería de mandos, ratones y otros dispositivos.",
         Kind::Notas => "Ten a la vista tus notas (notas.md en la carpeta de Vitrina).",
         Kind::Recordatorios => "Marca tareas pendientes directamente en el escritorio.",
@@ -639,52 +639,167 @@ fn hostname() -> String {
     std::fs::read_to_string("/etc/hostname").map(|s| s.trim().to_string()).unwrap_or_default()
 }
 
+/// "16 GB", "1,8 TB"
+fn size_txt(gb: f32) -> String {
+    if gb >= 1000.0 { format!("{:.1} TB", gb / 1024.0).replace('.', ",") } else { format!("{} GB", gb.round()) }
+}
+
+/// One ring of the monitor.
+struct Gauge {
+    label: String,
+    val: Option<f32>,
+    txt: String,
+    sub: String,
+    /// the same for a narrow column
+    short: String,
+    col: Col,
+}
+
+/// Centre x of ring `i` of `n`, `per` in each row; a last row that is not full goes centred.
+fn ring_x(i: usize, n: usize, per: usize, x: f32, w: f32) -> f32 {
+    let row = (n - i / per * per).min(per);
+    let cw = w / per as f32;
+    x + (w - cw * row as f32) / 2.0 + cw * ((i % per) as f32 + 0.5)
+}
+
+/// The parts of this computer, whatever they are: CPU, every GPU, RAM and the drives together.
+fn gauges(s: &data::Sys, cx: &Ctx) -> Vec<Gauge> {
+    let pct = |v: Option<f32>| v.map(|v| format!("{}%", (v * 100.0).round())).unwrap_or_else(|| "—".into());
+    let deg = |t: Option<f32>| t.map(|t| format!("{}°", t.round())).unwrap_or_default();
+    let cpu = if s.temp.is_some() { deg(s.temp) } else if s.threads > 0 { format!("{} hilos", s.threads) } else { String::new() };
+    let mut v = vec![Gauge {
+        label: "CPU".into(),
+        val: Some(s.cpu),
+        txt: pct(Some(s.cpu)),
+        short: cpu.clone(),
+        sub: cpu,
+        col: cx.th.green,
+    }];
+    let many = s.gpus.len() > 1;
+    for (i, g) in s.gpus.iter().enumerate() {
+        // with several, the memory tells which is which (integrated ones have none to speak of)
+        let mem = if many && g.vram_total >= 1.0 { size_txt(g.vram_total) } else { String::new() };
+        v.push(Gauge {
+            label: if many { format!("GPU {}", i + 1) } else { "GPU".into() },
+            val: g.load,
+            txt: pct(g.load),
+            sub: format!("{mem} {}", deg(g.temp)).trim().to_string(),
+            short: if g.temp.is_some() { deg(g.temp) } else { mem },
+            col: cx.th.blue,
+        });
+    }
+    v.push(Gauge {
+        label: "RAM".into(),
+        val: Some(s.ram),
+        txt: format!("{:.1}", s.ram_used).replace('.', ","),
+        sub: format!("de {}", size_txt(s.ram_total)),
+        short: size_txt(s.ram_total),
+        col: cx.th.purple,
+    });
+    let (used, total) = s.disks.iter().fold((0.0, 0.0), |a, d| (a.0 + d.used, a.1 + d.total));
+    if total > 0.0 {
+        let val = Some(used / total);
+        v.push(Gauge { label: if s.disks.len() > 1 { "DISCOS".into() } else { "DISCO".into() }, val, txt: pct(val), sub: format!("de {}", size_txt(total)), short: size_txt(total), col: cx.th.orange });
+    }
+    v
+}
+
 fn monitor(p: &mut Painter, w: &WidgetCfg, r: Rect, cx: &Ctx) {
     card(p, r, cx, None);
     let s = &cx.d.sys;
-    let items: [(&str, Option<f32>, String, Col); 4] = [
-        ("CPU", Some(s.cpu), format!("{}%", (s.cpu * 100.0).round()), cx.th.green),
-        ("GPU", s.gpu, s.gpu.map(|g| format!("{}%", (g * 100.0).round())).unwrap_or("—".into()), cx.th.blue),
-        ("RAM", Some(s.ram), format!("{:.1}", s.ram_used).replace('.', ","), cx.th.purple),
-        ("TEMP", s.temp.or(s.gpu_temp).map(|t| t / 100.0), s.temp.or(s.gpu_temp).map(|t| format!("{}°", t.round())).unwrap_or("—".into()), cx.th.orange),
-    ];
-    match w.tam {
-        Size::Pequeno => {
-            for (i, it) in items.iter().enumerate() {
-                let x = r.x + r.w * if i % 2 == 0 { 0.28 } else { 0.72 };
-                let y = r.y + if i < 2 { 50.0 } else { 122.0 };
-                ring(p, x, y, 25.0, 6.5, it.1.unwrap_or(0.0), it.3, cx);
-                p.text(x, y + 4.5, &it.2, 12.5, W::Semibold, cx.th.text, Align::Center);
-                p.text(x, y + 42.0, it.0, 10.0, W::Semibold, cx.th.text2, Align::Center);
-            }
+    let mut items = gauges(s, cx);
+    if w.tam == Size::Pequeno {
+        // 2×2 while it fits, then up to 3×3: the drives leave first, the GPUs come before them
+        items.truncate(9);
+        let n = items.len();
+        let per = if n <= 4 { 2 } else { 3 };
+        let rows = n.div_ceil(per);
+        // (first row, row height, radius, text, label, from the ring to its label)
+        let (y0, dy, rad, f, lf, ly) = match (per, rows) {
+            (2, 1) => (78.0, 0.0, 25.0, 12.5, 10.0, 14.0),
+            (2, _) => (43.0, 73.0, 25.0, 12.5, 10.0, 13.0),
+            (_, 2) => (48.0, 71.0, 20.5, 10.5, 9.5, 14.0),
+            _ => (28.0, 50.0, 16.0, 9.0, 8.5, 12.0),
+        };
+        let inset = if per == 2 { 7.0 } else { 9.0 };
+        for (i, it) in items.iter().enumerate() {
+            let x = ring_x(i, n, per, r.x + inset, r.w - 2.0 * inset);
+            let y = r.y + y0 + dy * (i / per) as f32;
+            ring(p, x, y, rad, rad * 0.26, it.val.unwrap_or(0.0), it.col, cx);
+            p.text(x, y + f * 0.36, &it.txt, f, W::Semibold, cx.th.text, Align::Center);
+            p.text(x, y + rad + ly, &it.label, lf, W::Semibold, cx.th.text2, Align::Center);
         }
-        _ => {
-            p.text(r.x + PAD, r.y + PAD + 13.0, "Monitor del sistema", 13.0, W::Semibold, cx.th.text, Align::Left);
-            p.text_fit(r.right() - PAD, r.y + PAD + 13.0, &hostname(), 12.0, W::Medium, cx.th.text2, Align::Right, 120.0);
-            let cw = (r.w - 2.0 * PAD) / 4.0;
-            for (i, it) in items.iter().enumerate() {
-                let x = r.x + PAD + cw * (i as f32 + 0.5);
-                let y = r.y + 88.0;
-                ring(p, x, y, 31.0, 8.0, it.1.unwrap_or(0.0), it.3, cx);
-                p.text(x, y + 5.5, &it.2, 15.0, W::Semibold, cx.th.text, Align::Center);
-                p.text(x, y + 56.0, it.0, 11.0, W::Semibold, cx.th.text2, Align::Center);
-            }
-            if w.tam == Size::Grande {
-                let g = Rect::new(r.x + PAD, r.y + SMALL + 34.0, r.w - 2.0 * PAD, r.h - SMALL - 34.0 - PAD);
-                p.text(g.x, g.y - 10.0, "CPU · últimos 2 minutos", 12.0, W::Semibold, cx.th.text2, Align::Left);
-                p.rrect(g, 10.0, cx.th.fill);
-                let hist = &cx.d.cpu_hist;
-                let n = 60usize;
-                let bw = g.w / n as f32;
-                for (k, v) in hist.iter().rev().take(n).enumerate() {
-                    let bh = (v * (g.h - 8.0)).max(1.5);
-                    let bx = g.right() - bw * (k as f32 + 1.0);
-                    p.rrect(Rect::new(bx + 1.0, g.bottom() - 4.0 - bh, bw - 2.0, bh), 1.5, cx.th.green);
-                }
-                let ram = format!("Memoria: {:.1} de {:.1} GB", s.ram_used, s.ram_total).replace('.', ",");
-                p.text(g.right(), g.y - 10.0, &ram, 12.0, W::Medium, cx.th.text2, Align::Right);
-            }
+        return;
+    }
+    p.text(r.x + PAD, r.y + PAD + 13.0, "Monitor del sistema", 13.0, W::Semibold, cx.th.text, Align::Left);
+    p.text_fit(r.right() - PAD, r.y + PAD + 13.0, &hostname(), 12.0, W::Medium, cx.th.text2, Align::Right, 120.0);
+    // one row of rings up to seven, two rows beyond that
+    items.truncate(14);
+    let rows = if items.len() > 7 { 2 } else { 1 };
+    let per = items.len().div_ceil(rows);
+    let cw = (r.w - 2.0 * PAD) / per as f32;
+    let rad = if rows == 2 { 18.0 } else { (cw * 0.5 - 5.0).min(30.0) };
+    for (i, it) in items.iter().enumerate() {
+        let x = ring_x(i, items.len(), per, r.x + PAD, r.w - 2.0 * PAD);
+        let y = r.y + if rows == 2 { 60.0 + 62.0 * (i / per) as f32 } else { 84.0 };
+        ring(p, x, y, rad, rad * 0.26, it.val.unwrap_or(0.0), it.col, cx);
+        let f = (rad * 0.5).max(9.0);
+        p.text(x, y + f * 0.36, &it.txt, f, W::Semibold, cx.th.text, Align::Center);
+        if rows == 2 {
+            p.text(x, y + rad + 13.0, &it.label, 9.0, W::Semibold, cx.th.text2, Align::Center);
+        } else {
+            let ly = r.y + 84.0 + 30.0 + 19.0;
+            p.text(x, ly, &it.label, 11.0, W::Semibold, cx.th.text, Align::Center);
+            p.text_fit(x, ly + 14.0, if cw < 60.0 { &it.short } else { &it.sub }, 10.0, W::Medium, cx.th.text2, Align::Center, cw - 2.0);
         }
+    }
+    if w.tam != Size::Grande {
+        return;
+    }
+    // the parts by name, and what is left over for the CPU history
+    let mut parts: Vec<(String, String, f32, Col)> = Vec::new();
+    for (i, g) in s.gpus.iter().enumerate() {
+        let name = if s.gpus.len() > 1 { format!("GPU {} · {}", i + 1, g.name) } else { g.name.clone() };
+        let (frac, mem) = if g.vram_total >= 1.0 {
+            (g.vram_used / g.vram_total, format!("{:.1} de {}", g.vram_used, size_txt(g.vram_total)).replace('.', ","))
+        } else {
+            (g.load.unwrap_or(0.0), "integrada".into())
+        };
+        parts.push((name, mem, frac, cx.th.blue));
+    }
+    for d in &s.disks {
+        parts.push((d.name.clone(), format!("{} libres de {}", size_txt(d.total - d.used), size_txt(d.total)), d.used / d.total, cx.th.orange));
+    }
+    let (top, bottom, lh) = (r.y + SMALL + 8.0, r.bottom() - 12.0, 25.0);
+    let fit = ((bottom - top) / lh) as usize;
+    let extra = parts.len().saturating_sub(fit);
+    let shown = if extra > 0 { fit - 1 } else { parts.len() };
+    let lines = (shown + (extra > 0) as usize) as f32;
+    let hist_h = bottom - lh * lines - top - 26.0;
+    // no room for the history: the list takes the whole space
+    let lh = if hist_h > 24.0 { lh } else { ((bottom - top) / lines).min(36.0) };
+    let mut y = bottom - lh * lines + (lh - 25.0) * 0.5;
+    if hist_h > 24.0 {
+        let g = Rect::new(r.x + PAD, top + 16.0, r.w - 2.0 * PAD, hist_h);
+        let name = if s.cpu_name.is_empty() { "CPU".to_string() } else { s.cpu_name.clone() };
+        p.text(g.x, g.y - 7.0, &name, 11.0, W::Semibold, cx.th.text, Align::Left);
+        p.text(g.right(), g.y - 7.0, "últimos 2 minutos", 10.5, W::Medium, cx.th.text2, Align::Right);
+        p.rrect(g, 9.0, cx.th.fill);
+        let n = 60usize;
+        let bw = g.w / n as f32;
+        for (k, v) in cx.d.cpu_hist.iter().rev().take(n).enumerate() {
+            let bh = (v * (g.h - 8.0)).max(1.5);
+            p.rrect(Rect::new(g.right() - bw * (k as f32 + 1.0) + 1.0, g.bottom() - 4.0 - bh, bw - 2.0, bh), 1.5, cx.th.green);
+        }
+    }
+    for (name, val, frac, col) in parts.iter().take(shown) {
+        let vw = p.text(r.right() - PAD, y + 12.0, val, 10.5, W::Medium, cx.th.text2, Align::Right);
+        p.text_fit(r.x + PAD, y + 12.0, name, 11.0, W::Semibold, cx.th.text, Align::Left, r.w - 2.0 * PAD - vw - 8.0);
+        ai_bar(p, Rect::new(r.x + PAD, y + 16.0, r.w - 2.0 * PAD, 4.0), Some(*frac), if *frac > 0.95 { cx.th.red } else { *col }, cx);
+        y += lh;
+    }
+    if extra > 0 {
+        p.text(r.x + PAD, y + 13.0, &format!("y {} más", parts.len() - shown), 10.5, W::Medium, cx.th.text2, Align::Left);
     }
 }
 
