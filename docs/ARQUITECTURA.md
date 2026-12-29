@@ -143,9 +143,10 @@ con Windows 11 (4K al 150 %, dos RTX 5060 Ti, tema oscuro).
 - Paneles (`App::panel`): en Windows difuminan una copia en memoria de la pantalla (`IMG_SCREEN`).
 - Pruebas: `VITRINA_WALL=imagen` cambia el fondo en Windows; `ctl shot` en Linux dibuja fuera de pantalla
   (no molesta si hay un juego abierto).
-- Pendiente (24-12-2026): medir CPU en reposo en la BC-250, ver menú/galería allí, compilar la release de
-  Linux (`build_release_linux.sh`, usa la BC-250) y publicar. Desde la 0.3.1 el código de Linux solo
-  se ha comprobado con `check_linux.sh`: falta ejecutarlo en un Linux real (GPU, VRAM y discos incluidos).
+- Comprobado en la BC-250 con la 0.3.3 (29-12-2026): 0,6 % de un núcleo en reposo, 74 MB, GPU por fdinfo,
+  temperaturas y disco. `scripts/linux_virtual_test.sh` prueba allí cambios de pantalla, menú y galería en un
+  KWin virtual invisible, sin tocar el monitor ni los ajustes del usuario.
+- Sin probar en real: Linux con NVIDIA o varias GPU, y AMD/Intel en Windows.
 
 ## Cuidado
 - Rutas de Windows en Python: usar cadenas raw o el Edit tool (`'\4'` se convirtió en un carácter de control).
