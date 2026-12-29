@@ -149,7 +149,9 @@ fn arrange(items: &[Item], size: (u32, u32), zoom: (f32, f32)) -> (f32, Vec<Rect
     // the same arrangement a little smaller reads better than another arrangement at full size
     for z in steps(zoom.1.max(0.7)) {
         let v = by_groups(items, to(z));
-        if tidy(&v, to(z)) {
+        // different groups must not end up touching
+        let apart = |i: usize, j: usize| !v[i].overlaps(&v[j], 16.0) || items[i].r.overlaps(&items[j].r, 16.0);
+        if tidy(&v, to(z)) && (0..v.len()).all(|i| (0..i).all(|j| apart(i, j))) {
             return (z, v);
         }
     }
@@ -276,6 +278,14 @@ mod tests {
         let v = [(32.0, 32.0, 364.0, 364.0), (420.0, 32.0, 364.0, 364.0), (1776.0, 32.0, 364.0, 364.0), (2164.0, 32.0, 364.0, 364.0)];
         let (z, p) = arrange(&items(&v, UHD), (1280, 1392), (1.0, 0.4));
         assert!(tidy(&p, (1280.0 / z, 1392.0 / z)));
+    }
+
+    #[test]
+    fn a_tiny_screen_leaves_a_gap() {
+        let mut v = items(&BLOCK, UHD);
+        v.push(Item { id: 9, r: Rect::new(32.0, 32.0, 170.0, 170.0), from: v[0].from });
+        let (z, p) = arrange(&v, (800, 552), (1.0, 0.4));
+        assert!(tidy(&p, (800.0 / z, 552.0 / z)) && !p[..4].iter().any(|r| r.overlaps(&p[4], 7.0)), "{z} {p:?}");
     }
 
     #[test]
