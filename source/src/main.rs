@@ -16,6 +16,7 @@ mod hw;
 mod hw_linux;
 mod icons;
 mod ipc;
+mod layout;
 mod plat;
 #[cfg_attr(target_os = "linux", path = "sys_linux.rs")]
 #[cfg_attr(windows, path = "sys_win.rs")]

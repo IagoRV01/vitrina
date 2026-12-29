@@ -49,6 +49,9 @@ pub struct Surf {
     pub frame_pending: Option<Instant>,
 }
 
+/// The compositor scales the surface: the widgets are moved to fit, never shrunk.
+pub const MIN_ZOOM: f32 = 1.0;
+
 pub struct Plat {
     pub conn: Connection,
     pub qh: QueueHandle<App>,
@@ -178,6 +181,9 @@ impl App {
     }
 
     fn configure_surf(&mut self, which: Which, w: u32, h: u32) {
+        if which == Which::Desk {
+            self.fit_widgets((w, h));
+        }
         let display = self.plat.conn.backend().display_ptr() as *mut std::ffi::c_void;
         let Some(s) = (match which {
             Which::Desk => self.desk.as_mut(),
@@ -208,6 +214,8 @@ impl App {
             Which::None => {}
         }
     }
+
+    pub fn fake_screen(&mut self, _w: i32, _h: i32, _dpi: u32) {}
 
     /// Creates or drops the overlay surface for the current mode.
     pub fn plat_mode_changed(&mut self) {

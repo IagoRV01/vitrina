@@ -98,8 +98,12 @@ pub struct Config {
     pub ubicacion: Option<Place>,
     #[serde(default)]
     pub fotos_dir: Option<String>,
+    /// `x`, `y` are where they are now; the places on each screen size are in `disposiciones`
     #[serde(default)]
     pub widgets: Vec<WidgetCfg>,
+    /// arrangement for each screen size the user has arranged, the latest one first
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub disposiciones: Vec<crate::layout::Disposicion>,
 }
 
 fn auto() -> String {
@@ -108,7 +112,7 @@ fn auto() -> String {
 
 impl Default for Config {
     fn default() -> Self {
-        Config { apariencia: auto(), vidrio: false, ubicacion: None, fotos_dir: None, widgets: Vec::new() }
+        Config { apariencia: auto(), vidrio: false, ubicacion: None, fotos_dir: None, widgets: Vec::new(), disposiciones: Vec::new() }
     }
 }
 

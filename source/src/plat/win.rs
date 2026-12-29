@@ -25,7 +25,7 @@ use windows_sys::Win32::Graphics::Gdi::{
 };
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::Threading::GetCurrentThreadId;
-use windows_sys::Win32::UI::HiDpi::{GetDpiForWindow, SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2};
+use windows_sys::Win32::UI::HiDpi::{GetDpiForMonitor, SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     ReleaseCapture, SetCapture, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT, VK_BACK, VK_ESCAPE, VK_RETURN,
 };
@@ -51,17 +51,35 @@ impl Tx {
 }
 
 // ---------------------------------------------------------------- state
+/// How much the widgets may shrink on a screen where they do not fit.
+pub const MIN_ZOOM: f32 = 0.4;
+
 pub struct Plat {
     rx: mpsc::Receiver<Msg>,
     /// test mode: windows live far off-screen and never take focus
     offscreen: bool,
     /// work area of the primary monitor, physical pixels
     area: RECT,
+    /// of the primary monitor. Not GetDpiForWindow: Windows leaves a layered window that nobody
+    /// moves with the DPI it had before the resolution changed
     dpi: u32,
+    /// tests: a made-up screen (`ctl pantalla`)
+    fake: Option<(RECT, u32)>,
     wall_sent: Option<String>,
 }
 
 impl Plat {
+    /// Work area and DPI of the primary monitor at this moment.
+    fn now(&self) -> (RECT, u32) {
+        self.fake.unwrap_or_else(|| (work_area(), monitor_dpi()))
+    }
+
+    fn moved(&self) -> bool {
+        let (a, dpi) = self.now();
+        let b = self.area;
+        dpi != self.dpi || (a.left, a.top, a.right, a.bottom) != (b.left, b.top, b.right, b.bottom)
+    }
+
     /// The work area as our windows see it: position (moved away in test mode) and size.
     fn full(&self) -> (i32, i32, u32, u32) {
         let a = self.area;
@@ -346,6 +364,14 @@ fn work_area() -> RECT {
     r
 }
 
+fn monitor_dpi() -> u32 {
+    use windows_sys::Win32::Graphics::Gdi::{MonitorFromPoint, MONITOR_DEFAULTTOPRIMARY};
+    use windows_sys::Win32::UI::HiDpi::MDT_EFFECTIVE_DPI;
+    let (mut x, mut y) = (96u32, 96u32);
+    unsafe { GetDpiForMonitor(MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY), MDT_EFFECTIVE_DPI, &mut x, &mut y) };
+    x.max(96)
+}
+
 // ---------------------------------------------------------------- start-up
 pub fn run(open_editor: bool) {
     START.get_or_init(Instant::now);
@@ -364,11 +390,10 @@ pub fn run(open_editor: bool) {
     }
     register_class();
     let offscreen = std::env::var_os("VITRINA_OFFSCREEN").is_some();
-    let plat = Plat { rx, offscreen, area: work_area(), dpi: 96, wall_sent: None };
+    let plat = Plat { rx, offscreen, area: work_area(), dpi: monitor_dpi(), fake: None, wall_sent: None };
     let mut app = App::new(plat, tx, open_editor);
     let desk = app.make_surf(true);
     DESK.store(desk.hwnd as isize, Ordering::Relaxed);
-    app.plat.dpi = unsafe { GetDpiForWindow(desk.hwnd) }.max(96);
     app.desk = Some(desk);
     app.fit_surfaces();
     app.desk_ready();
@@ -445,7 +470,7 @@ impl App {
                 SetForegroundWindow(hwnd);
             }
         }
-        let scale = self.plat.dpi.max(96) as f32 / 96.0;
+        let scale = self.px_scale();
         let canvas = Some(self.gpu.create_offscreen(pw, ph));
         Surf {
             canvas,
@@ -464,12 +489,11 @@ impl App {
 
     /// Re-reads the work area and DPI; the next frame moves and resizes the windows to match.
     fn fit_surfaces(&mut self) {
-        self.plat.area = work_area();
-        if let Some(d) = &self.desk {
-            self.plat.dpi = unsafe { GetDpiForWindow(d.hwnd) }.max(96);
-        }
+        (self.plat.area, self.plat.dpi) = self.plat.now();
         let (_, _, pw, ph) = self.plat.full();
-        let scale = self.plat.dpi as f32 / 96.0;
+        let k = self.plat.dpi as f32 / 96.0;
+        self.fit_widgets(((pw as f32 / k).round() as u32, (ph as f32 / k).round() as u32));
+        let scale = self.px_scale();
         for s in [self.desk.as_mut(), self.over.as_mut()].into_iter().flatten() {
             s.scale = scale;
             s.w = (pw as f32 / scale).round() as u32;
@@ -478,6 +502,33 @@ impl App {
         self.desk_dirty = true;
         self.over_dirty = true;
         self.region_dirty = true;
+    }
+
+    /// Physical pixels per widget unit.
+    fn px_scale(&self) -> f32 {
+        self.plat.dpi.max(96) as f32 / 96.0 * self.zoom
+    }
+
+    /// The resolution, the scale, the taskbar or the primary monitor may have changed.
+    fn screen_changed(&mut self) {
+        if self.plat.moved() {
+            // an open menu or gallery was laid out for (and shows a picture of) the old screen
+            self.press = None;
+            self.drag = None;
+            if !matches!(self.mode, Mode::Normal) {
+                self.set_mode(Mode::Normal);
+            }
+        }
+        self.fit_surfaces();
+        self.plat.wall_sent = None;
+        self.send_wallpaper();
+    }
+
+    /// Tests (`ctl pantalla ANCHO ALTO PPP`), only off-screen.
+    pub fn fake_screen(&mut self, w: i32, h: i32, dpi: u32) {
+        if self.plat.offscreen {
+            self.plat.fake = (w > 0).then_some((RECT { left: 0, top: 0, right: w, bottom: h }, dpi.max(96)));
+        }
     }
 
     fn which_hwnd(&self, h: HWND) -> Which {
@@ -542,11 +593,7 @@ impl App {
                     }
                 }
                 Ev::Key(k, t) => self.on_key(k, t),
-                Ev::Display => {
-                    self.fit_surfaces();
-                    self.plat.wall_sent = None;
-                    self.send_wallpaper();
-                }
+                Ev::Display => self.screen_changed(),
                 Ev::Wallpaper => {
                     self.plat.wall_sent = None;
                     self.send_wallpaper();
@@ -602,6 +649,10 @@ impl App {
     /// Explorer may restack the desktop (start-up, a full-screen game, "show desktop"): put the
     /// widgets back right above it, and show the window again if something hid it.
     pub fn plat_tick(&mut self) {
+        // the messages about a new screen can come before Windows has finished changing it
+        if self.plat.moved() {
+            self.screen_changed();
+        }
         if DESK_TOP.load(Ordering::Relaxed) {
             return;
         }
@@ -648,7 +699,7 @@ impl App {
             return (x, y, 1, 1);
         }
         const MARGIN: f32 = 32.0;
-        let k = self.plat.dpi.max(96) as f32 / 96.0;
+        let k = self.px_scale();
         let (mut x0, mut y0, mut x1, mut y1) = (f32::MAX, f32::MAX, f32::MIN, f32::MIN);
         for r in self.cfg.widgets.iter().map(|c| self.wrect(c)) {
             (x0, y0) = (x0.min(r.x - MARGIN), y0.min(r.y - MARGIN));

@@ -177,7 +177,8 @@ impl App {
         let (nx, ny) = {
             let others = self.others(Some(id));
             let (ww, hh) = dims(size);
-            if self.free(&others, &Rect::new(x, y, ww, hh)) {
+            let (sw, sh) = self.screen();
+            if x + ww <= sw && y + hh <= sh && self.free(&others, &Rect::new(x, y, ww, hh)) {
                 (x, y)
             } else {
                 self.find_free(Some(id), size, Some((x, y)))
@@ -192,6 +193,7 @@ impl App {
     }
 
     pub fn after_cfg_change(&mut self) {
+        self.remember_layout();
         self.cfg.save();
         self.push_weather_places();
         self.desk_dirty = true;
@@ -317,6 +319,8 @@ impl App {
                 self.cfg.vidrio = matches!(parts.get(1).copied(), Some("on") | Some("si") | Some("1"));
                 self.after_cfg_change();
             }
+            // tests: pretends the screen is W×H pixels at that DPI
+            "pantalla" => self.fake_screen(num(1) as i32, num(2) as i32, num(3) as u32),
             "menu" => {
                 let id = num(1) as u64;
                 if let Some(w) = self.widget(id) {

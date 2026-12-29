@@ -161,6 +161,12 @@ pub struct App {
     pub desk_retry: Option<Instant>,
     pub geo_seq: u64,
     pub dark_sys: bool,
+    /// logical size of the work area the widgets are arranged for
+    pub fitted: Option<(u32, u32)>,
+    /// 1 unless the widgets have to shrink to fit (see `layout.rs`)
+    pub zoom: f32,
+    /// (widget, x, y) as `fit_widgets` left them, to notice what the user moves
+    pub placed: Vec<(u64, f32, f32)>,
 }
 
 impl App {
@@ -214,6 +220,9 @@ impl App {
             desk_retry: None,
             geo_seq: 0,
             dark_sys: crate::theme::system_is_dark(),
+            fitted: None,
+            zoom: 1.0,
+            placed: Vec::new(),
         };
         app.reload_files(true);
         if app.cfg.ubicacion.is_none() {

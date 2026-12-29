@@ -10,6 +10,7 @@ cuentas que uses en T3 Code).
 
 - Abre «Vitrina»/«Widgets» (o ejecuta `vitrina`) para la galería: clic o arrastre para añadir, «−» para quitar.
 - Arrastra los widgets en el escritorio; se alinean con los demás.
+- Si cambia la resolución o la escala (Sunshine, otro monitor…) se recolocan solos, y cada pantalla recuerda su orden.
 - Clic derecho en un widget: tamaño, ciudad, eliminar, fondo de vidrio, tema.
 
 ## Instalar

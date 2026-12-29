@@ -98,6 +98,18 @@ con Windows 11 (4K al 150 %, dos RTX 5060 Ti, tema oscuro).
   T3 con el mismo inicio de sesión salen una vez; nombres repetidos se numeran. T3 solo refresca mientras
   está abierto: Vitrina mira sus ficheros cada 15 s. Antigravity tiene dos cupos (`groups`): Gemini y «3p».
 
+## Cambios de resolución (0.3.3): `layout.rs`
+- `fit_widgets(tamaño lógico)` coloca todo cuando cambian resolución, escala, barra de tareas o monitor
+  principal (Sunshine, Escritorio remoto). `config.toml` guarda en `disposiciones` cada tamaño de pantalla que
+  el usuario ha ordenado; vuelve exacto. En los demás se calcula desde el más parecido y NO se guarda.
+- Los grupos de widgets vecinos se mueven juntos y conservan su distancia al borde. Si no caben, encogen
+  (`App::zoom`, hasta 0,4; solo Windows: en Wayland `MIN_ZOOM` es 1) y, si no, se recolocan uno a uno.
+- Windows: el DPI se lee del monitor (`monitor_dpi`), nunca con `GetDpiForWindow`: a una ventana *layered* que
+  nadie mueve Windows le deja el DPI anterior (por eso quedaban pequeños al volver de Sunshine). Además
+  `plat_tick` compara pantalla y DPI cada segundo, porque los avisos pueden llegar antes de tiempo.
+- Prueba fuera de pantalla: `scripts/win_test.sh ctl pantalla 1920 1032 96` (ancho, alto, PPP; `0` = la real).
+  Cada cambio deja en el registro `pantalla W×H: widgets al N %`.
+
 ## Hardware (0.3.2): el monitor enseña lo que tenga cada equipo
 - `data::sys_loop` lee cada 2 s y vuelve a buscar GPU y discos cada 30 s. `Sys.gpus` y `Sys.disks` son listas;
   no volver a resumirlas en «la GPU más ocupada». El registro escribe `equipo: GPU: … · discos: …`.
